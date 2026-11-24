@@ -1012,3 +1012,75 @@ class MlhOnModelTest(unittest.TestCase):
             self.assertEqual(kwargs, {"num_neighbors": 1, "return_distance": True})
 
         self.assertEqual(on_model, mlh_on_model_case.mlh_on_model)
+
+
+class EvidenceUpdateError(Exception):
+    pass
+
+
+class MultithreadedEvidenceUpdateExceptionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.lm = EvidenceGraphLM(
+            max_match_distance=MAX_MATCH_DISTANCE,
+            tolerances={},
+            feature_weights={},
+            use_multithreading=True,
+        )
+
+    @staticmethod
+    def _raise_for_failing_graph(*args) -> None:
+        if args[-1] is sentinel.failing_graph_id:
+            raise EvidenceUpdateError
+
+    @patch(
+        "tbp.monty.frameworks.models.evidence_matching.learning_module.EvidenceGraphLM._update_evidence"
+    )
+    @patch(
+        "tbp.monty.frameworks.models.evidence_matching.learning_module.EvidenceGraphLM.get_all_known_object_ids"
+    )
+    def test_update_possible_matches_raises_exception_from_update_evidence(
+        self,
+        get_all_known_object_ids_mock: MagicMock,
+        update_evidence_mock: MagicMock,
+    ) -> None:
+        get_all_known_object_ids_mock.return_value = [
+            sentinel.graph_id,
+            sentinel.failing_graph_id,
+        ]
+        update_evidence_mock.side_effect = self._raise_for_failing_graph
+        self.lm.hypotheses_updater = MagicMock()
+
+        with self.assertRaises(EvidenceUpdateError):
+            self.lm._update_possible_matches(
+                ctx=None, query=[sentinel.features, sentinel.displacements]
+            )
+
+        self.assertEqual(update_evidence_mock.call_count, 2)
+
+    @patch(
+        "tbp.monty.frameworks.models.evidence_matching.learning_module.EvidenceGraphLM._update_evidence_with_vote"
+    )
+    @patch(
+        "tbp.monty.frameworks.models.evidence_matching.learning_module.EvidenceGraphLM.get_all_known_object_ids"
+    )
+    def test_receive_votes_raises_exception_from_update_evidence_with_vote(
+        self,
+        get_all_known_object_ids_mock: MagicMock,
+        update_evidence_with_vote_mock: MagicMock,
+    ) -> None:
+        get_all_known_object_ids_mock.return_value = [
+            sentinel.graph_id,
+            sentinel.failing_graph_id,
+        ]
+        update_evidence_with_vote_mock.side_effect = self._raise_for_failing_graph
+        self.lm.buffer = MagicMock()
+        self.lm.buffer.get_num_observations_on_object.return_value = 1
+        vote_data = {
+            sentinel.graph_id: sentinel.vote,
+            sentinel.failing_graph_id: sentinel.failing_vote,
+        }
+
+        with self.assertRaises(EvidenceUpdateError):
+            self.lm.receive_votes(vote_data)
+
+        self.assertEqual(update_evidence_with_vote_mock.call_count, 2)
