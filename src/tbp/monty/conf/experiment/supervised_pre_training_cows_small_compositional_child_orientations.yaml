@@ -1,0 +1,16 @@
+# @package _global_
+
+# supervised_pre_training_cows_small_compositional_orientation_logs on 016_sphere
+# and 017_sphere_tbp only.
+
+defaults:
+  - supervised_pre_training_cows_small_compositional_orientation_logs
+
+experiment:
+  config:
+    train_env_interface_args:
+      object_names:
+        - 016_sphere
+        - 017_sphere_tbp
+    logging:
+      run_name: supervised_pre_training_cows_small_compositional_child_orientations
