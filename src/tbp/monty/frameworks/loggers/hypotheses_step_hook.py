@@ -60,10 +60,12 @@ class _HypothesesSnapshot:
 class ChildHypothesesStepHook:
     """Logs the child LM's hypotheses behind every message it sends.
 
-    Monty collects LM outputs at the start of a step, before the LMs step. So the
-    message the child LM sends at step ``t`` was computed from its hypotheses at
-    the end of step ``t - 1``. The hook therefore keeps a copy of the hypotheses at
-    the end of every step and pairs it with the next step's message.
+    By default Monty collects LM outputs at the start of a step, before the LMs
+    step. So the message the child LM sends at step ``t`` was computed from its
+    hypotheses at the end of step ``t - 1``, and the hook pairs it with a copy of
+    the hypotheses taken at the end of the previous step. With
+    ``same_step_lm_outputs`` enabled, Monty refreshes the child's output right
+    after it steps, and the hook pairs the message with the current hypotheses.
 
     Writes to ``output_dir``, with file names tagged by the parent object:
 
@@ -137,11 +139,21 @@ class ChildHypothesesStepHook:
                 and target.object_name in parent.graph_memory.get_memory_ids()
             )
 
+        child_lm = monty.learning_modules[self.child_lm_id]
+        same_step = getattr(monty, "same_step_lm_outputs", False)
+        if same_step:
+            # The output was refreshed right after the child LM stepped, so it
+            # comes from the hypotheses as they are now.
+            self._take_snapshot(child_lm)
+
         message = monty.learning_module_outputs[self.child_lm_id]
         if message.pass_message and self._mlh.get("graph_id") in self._snapshots:
             self._log_message(monty, step, message)
 
-        self._take_snapshot(monty.learning_modules[self.child_lm_id])
+        if not same_step:
+            # The next step's output is computed from the hypotheses as they are
+            # at the end of this step.
+            self._take_snapshot(child_lm)
         return actions
 
     def close(self) -> None:

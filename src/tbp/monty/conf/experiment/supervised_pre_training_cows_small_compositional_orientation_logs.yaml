@@ -7,6 +7,8 @@
 # - LM0's 016_sphere hypotheses behind every message LM0 sends
 #   (lm0_hypotheses/messages_<object>.csv and hypotheses_<object>_*.npz).
 # Works with run.py and run_parallel.py.
+# LM2 receives LM0's and LM1's output from the same step (same_step_lm_outputs),
+# so each child orientation is stored at the location it was computed at.
 
 defaults:
   - supervised_pre_training_cows_small_compositional
@@ -14,6 +16,9 @@ defaults:
 
 experiment:
   config:
+    monty_config:
+      monty_args:
+        same_step_lm_outputs: true
     logging:
       run_name: supervised_pre_training_cows_small_compositional_orientation_logs
     step_hook:

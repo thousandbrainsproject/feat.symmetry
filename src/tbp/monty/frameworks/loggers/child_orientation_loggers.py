@@ -194,7 +194,17 @@ class ChildOrientationLogger(BaseMontyLogger):
         if object_rotation is not None:
             object_rotation = object_rotation.inv()
 
-        infos = copy.deepcopy(lm.buffer.get_infos_for_graph_update())
+        # Same inputs GraphLM._update_memory passes to graph_memory.update_memory.
+        infos = copy.deepcopy(
+            {
+                "locations": lm.buffer.get_all_locations_on_object(),
+                "features": lm.buffer.get_all_features_on_object(),
+                "object_location_rel_body": lm.buffer.stats[
+                    "detected_location_rel_body"
+                ],
+                "location_rel_model": lm.buffer.stats["detected_location_on_model"],
+            }
+        )
         global_steps = lm.buffer._global_on_object_mask()
 
         updates = []
