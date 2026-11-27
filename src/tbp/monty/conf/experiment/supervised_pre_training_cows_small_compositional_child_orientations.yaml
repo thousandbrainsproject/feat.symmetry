@@ -1,7 +1,9 @@
 # @package _global_
 
 # supervised_pre_training_cows_small_compositional_orientation_logs on 016_sphere
-# and 017_sphere_tbp only.
+# and 023_mug only. The mug is the control: its pose is well defined, so LM0
+# should send a consistent child orientation whatever the scan path, while the
+# sphere's can change. The step hook logs LM0's hypotheses for both children.
 
 defaults:
   - supervised_pre_training_cows_small_compositional_orientation_logs
@@ -11,6 +13,10 @@ experiment:
     train_env_interface_args:
       object_names:
         - 016_sphere
-        - 017_sphere_tbp
+        - 023_mug
+    step_hook:
+      graph_ids:
+        - 016_sphere
+        - 023_mug
     logging:
       run_name: supervised_pre_training_cows_small_compositional_child_orientations
