@@ -184,7 +184,11 @@ class ChildHypothesesStepHook:
             return
 
         target = monty.primary_target
-        target_rotation = Rotation.from_quat(target.quat_rotation)
+        # Same construction as the object init sampler. (target.quat_rotation is
+        # scalar-first, which scipy's from_quat would misread.)
+        target_rotation = Rotation.from_euler(
+            "xyz", target.euler_rotation, degrees=True
+        )
         poses = snapshot.poses.reshape(n, 9)
         model_poses = (
             rotate_multiple_pose_vectors(poses, target_rotation.inv())
