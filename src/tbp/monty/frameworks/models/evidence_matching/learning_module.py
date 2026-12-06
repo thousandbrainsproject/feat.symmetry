@@ -574,6 +574,31 @@ class EvidenceGraphLM(GraphLM):
             sender_type="LM",
         )
 
+    def get_output_candidates(self, pool_percent: float) -> npt.NDArray[np.float64]:
+        """Return the orientations that could stand in for the MLH in the output.
+
+        These are the hypotheses of the most likely object whose evidence is within
+        `pool_percent` percent of that object's highest evidence. On a symmetric
+        object they are many and spread out; on an object whose pose is resolved
+        they sit close to the MLH.
+
+        Args:
+            pool_percent: Evidence window, in percent of the highest evidence.
+
+        Returns:
+            Hypothesis pose matrices of shape (N, 3, 3), in the same form as the
+            pose vectors of `get_output`. Empty if there is no MLH yet.
+        """
+        mlh = self._get_current_mlh()
+        graph_id = mlh["graph_id"]
+        if mlh["mlh_id"] is None or graph_id not in self._hypotheses:
+            return np.empty((0, 3, 3))
+        hypotheses = self._hypotheses[graph_id]
+        evidence = np.asarray(hypotheses.evidence)
+        top = evidence.max()
+        in_pool = evidence >= top - abs(top) * pool_percent / 100
+        return np.asarray(hypotheses.poses)[in_pool]
+
     # ------------------ Getters & Setters ---------------------
     def set_detected_object(self, terminal_state):
         """Set the current graph ID.

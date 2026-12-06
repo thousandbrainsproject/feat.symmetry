@@ -296,6 +296,37 @@ class EvidenceLMTest(BaseGraphTest):
             "Should recognize rotation 0, 0, 0.",
         )
 
+    def test_output_candidates_are_the_hypotheses_near_the_top_evidence(self):
+        fake_obs_test = copy.deepcopy(self.fake_obs_learn)
+        graph_lm = self.get_elm_with_fake_object(self.fake_obs_learn)
+        self.assertEqual(
+            graph_lm.get_output_candidates(pool_percent=20).shape,
+            (0, 3, 3),
+            "Should have no candidates before there is a most likely hypothesis.",
+        )
+        graph_lm.mode = ExperimentMode.EVAL
+        graph_lm.reset_stm()
+        graph_lm.fixme_reset_ground_truth(primary_target=self.placeholder_target)
+        for observation in fake_obs_test:
+            graph_lm.add_lm_processing_to_buffer_stats(lm_processed=True)
+            graph_lm.matching_step(self.ctx, [observation])
+
+        hypotheses = graph_lm._hypotheses["new_object0"]
+        evidence = np.asarray(hypotheses.evidence)
+        mlh_pose = graph_lm.current_mlh["rotation"].as_matrix()
+
+        top_only = graph_lm.get_output_candidates(pool_percent=0)
+        self.assertEqual(len(top_only), np.count_nonzero(evidence == evidence.max()))
+        np.testing.assert_allclose(
+            top_only[0], mlh_pose, err_msg="The MLH is always a candidate."
+        )
+        window = abs(evidence.max()) * 0.5
+        self.assertEqual(
+            len(graph_lm.get_output_candidates(pool_percent=50)),
+            np.count_nonzero(evidence >= evidence.max() - window),
+            "Candidates are the hypotheses within pool_percent of the top evidence.",
+        )
+
     def test_location_only_step_displaces_hypotheses_elm(self):
         """A location-only step displaces hypotheses without updating evidence.
 
