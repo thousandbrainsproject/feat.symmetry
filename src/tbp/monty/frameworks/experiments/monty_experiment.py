@@ -429,7 +429,11 @@ class MontyExperiment:
             attention_system = None
 
         # Create monty model
-        monty_args = config.pop("monty_args", {})
+        monty_args = dict(config.pop("monty_args", {}))
+        if monty_args.get("child_orientation_gate") is not None:
+            monty_args["child_orientation_gate"] = instantiate(
+                monty_args["child_orientation_gate"]
+            )
         monty_class = config.pop("monty_class")
         model = monty_class(
             sensor_modules=list(sensor_modules.values()),
