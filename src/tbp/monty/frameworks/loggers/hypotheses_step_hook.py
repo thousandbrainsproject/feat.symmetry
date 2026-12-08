@@ -84,6 +84,10 @@ class ChildHypothesesStepHook:
     parent model's reference frame (``model_q*``), i.e. rotated the same way the
     parent LM rotates them before storing. The parent stores the first episode of
     an object without rotating it.
+
+    ``sent_q*`` is the orientation that reaches the parent, in the same form as
+    ``q*``. With a child orientation gate (``gated`` is true) it is the gate's
+    choice, which can differ from the MLH; otherwise it is the MLH's.
     """
 
     def __init__(
@@ -201,11 +205,21 @@ class ChildHypothesesStepHook:
         evidence = snapshot.evidence
         max_evidence = float(evidence.max())
         tied = evidence >= max_evidence - self.tie_tolerance * abs(max_evidence)
+        # With a child orientation gate, the parent receives the gated copy of the
+        # message, which MontyBase keeps from when the parent collected its inputs
+        # this step. Read it before _collect_inputs_to_lm below gates it again.
+        gated_message = getattr(monty, "gated_lm_messages", {}).get(
+            (self.parent_lm_id, self.child_lm_id)
+        )
+        gated = gated_message is not None
+        if gated:
+            message = gated_message
         sent = np.asarray(
             message.morphological_features["pose_vectors"].value, dtype=float
-        )
+        ).reshape(3, 3)
+        sent_quat = Rotation.from_matrix(sent).as_quat()
         sent_vs_mlh = (
-            Rotation.from_matrix(sent.reshape(3, 3))
+            Rotation.from_matrix(sent)
             * Rotation.from_matrix(snapshot.poses[mlh_id]).inv()
         )
 
@@ -240,7 +254,12 @@ class ChildHypothesesStepHook:
                 "pose_fully_defined": bool(
                     message.morphological_features["pose_fully_defined"]
                 ),
+                "gated": gated,
                 "sent_vs_mlh_deg": float(np.degrees(sent_vs_mlh.magnitude())),
+                "sent_qx": sent_quat[0],
+                "sent_qy": sent_quat[1],
+                "sent_qz": sent_quat[2],
+                "sent_qw": sent_quat[3],
                 "qx": quats[mlh_id, 0],
                 "qy": quats[mlh_id, 1],
                 "qz": quats[mlh_id, 2],
