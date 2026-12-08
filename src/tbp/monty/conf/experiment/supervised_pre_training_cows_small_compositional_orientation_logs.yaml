@@ -1,18 +1,15 @@
 # @package _global_
 
-# supervised_pre_training_cows_small_compositional (all objects), logging into
-# <output_dir>/<run_name>/<timestamp>/orientation_logs/:
-# - every child orientation LM2 stores and LM2's graphs after each episode
-#   (child_orientations_<object>.csv, parent_graph_snapshots_<object>.csv);
-# - LM0's 016_sphere hypotheses behind every message LM0 sends
-#   (lm0_hypotheses/messages_<object>.csv and hypotheses_<object>_*.npz).
+# supervised_pre_training_cows_small_compositional (all objects), logging LM0's
+# 016_sphere hypotheses behind every message LM0 sends into
+# <output_dir>/<run_name>/<timestamp>/orientation_logs/lm0_hypotheses/
+# (messages_<object>.csv and hypotheses_<object>_*.npz).
 # Works with run.py and run_parallel.py.
 # LM2 receives LM0's and LM1's output from the same step (same_step_lm_outputs),
 # so each child orientation is stored at the location it was computed at.
 
 defaults:
   - supervised_pre_training_cows_small_compositional
-  - override /logging: child_orientation_train
 
 experiment:
   config:
