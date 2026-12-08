@@ -30,6 +30,7 @@ from tbp.monty.frameworks.models.abstract_monty_classes import (
     RuntimeContext,
     SensorModule,
 )
+from tbp.monty.frameworks.models.child_orientation_gate import ChildOrientationGate
 from tbp.monty.frameworks.models.motor_system import MotorSystem
 from tbp.monty.frameworks.models.motor_system_state import ProprioceptiveState
 from tbp.monty.memento import Memento
@@ -52,6 +53,7 @@ class MontyBase(Monty):
         lm_to_lm_vote_matrix,
         attention_system: AttentionSystem | None = None,
         same_step_lm_outputs: bool = False,
+        child_orientation_gate: ChildOrientationGate | None = None,
     ) -> None:
         """Initialize the base class.
 
@@ -84,6 +86,11 @@ class MontyBase(Monty):
                 children inferred from the current step's sensation. If False (the
                 default), parents receive their children's outputs from the
                 previous step.
+            child_orientation_gate: If given, every message from a child LM to a
+                parent LM carries the child orientation the gate selects instead
+                of the child's most likely one. Prototype (sc-8850). Needs
+                `same_step_lm_outputs`, so the candidates and the message belong
+                to the same step.
 
         Raises:
             ValueError: If `sm_to_lm_matrix` is not defined
@@ -93,6 +100,8 @@ class MontyBase(Monty):
                 `sensor_module_id`s of `sensor_modules`
             ValueError: If `same_step_lm_outputs` is True and some LM receives
                 input from an LM that is not indexed before it
+            ValueError: If `child_orientation_gate` is given without
+                `same_step_lm_outputs`
         """
         # Basic instance attributes
         self.sensor_modules = sensor_modules
@@ -145,6 +154,13 @@ class MontyBase(Monty):
                         f"input from {list(children)}."
                     )
         self.same_step_lm_outputs = same_step_lm_outputs
+
+        if child_orientation_gate is not None and not same_step_lm_outputs:
+            raise ValueError("child_orientation_gate needs same_step_lm_outputs.")
+        self._child_orientation_gate = child_orientation_gate
+        self.gated_lm_messages: dict[tuple[int, int], Message] = {}
+        """The gated message last delivered from child j to parent i, keyed by
+        (i, j). For logging; empty without a gate."""
 
         self._actions: list[Action] = []
         self._goals: list[Goal] = []
@@ -251,12 +267,37 @@ class MontyBase(Monty):
         ]
         if self.lm_to_lm_matrix is not None:
             sensory_inputs_from_lms = [
-                self.learning_module_outputs[j] for j in self.lm_to_lm_matrix[lm_id]
+                self._gate_child_message(lm_id, j) for j in self.lm_to_lm_matrix[lm_id]
             ]
         else:
             sensory_inputs_from_lms = []
         # Combine sensory inputs from SMs and LMs to LM i
         return self._combine_inputs(sensory_inputs_from_sms, sensory_inputs_from_lms)
+
+    def _gate_child_message(self, parent: int, child: int) -> Message:
+        """Return the message child LM `child` delivers to parent LM `parent`.
+
+        Without a gate, or when the child is not passing a message, this is the
+        child's output as is.
+
+        Args:
+            parent: Index of the receiving LM.
+            child: Index of the sending LM.
+
+        Returns:
+            The child's output, with the gated orientation if a gate is set.
+        """
+        message = self.learning_module_outputs[child]
+        if self._child_orientation_gate is None or not message.pass_message:
+            return message
+        gated = self._child_orientation_gate.apply(
+            message,
+            child_lm=self.learning_modules[child],
+            parent_lm=self.learning_modules[parent],
+            primary_target=getattr(self, "primary_target", None),
+        )
+        self.gated_lm_messages[parent, child] = gated
+        return gated
 
     def _combine_inputs(
         self, inputs_from_sms: Sequence[Message], inputs_from_lms: Sequence[Message]

@@ -78,3 +78,60 @@ class MontyBasePrivateTest(unittest.TestCase):
         ]
         self.attention_system.step.assert_called_once_with(goals, regions)
         self.assertIs(self.monty_base._goals, sentinel.attention_system_goals)
+
+
+class MontyBaseChildOrientationGateTest(unittest.TestCase):
+    def build(self, **kwargs) -> MontyBase:
+        sm = MagicMock()
+        sm.sensor_module_id = "sm1"
+        self.child, self.parent = MagicMock(), MagicMock()
+        return MontyBase(
+            sensor_modules=[sm],
+            learning_modules=[self.child, self.parent],
+            motor_system=MagicMock(),
+            sm_to_agent_dict={"sm1": AgentID("agent_id_0")},
+            sm_to_lm_matrix=[[0], [0]],
+            lm_to_lm_matrix=[[], [0]],
+            lm_to_lm_vote_matrix=None,
+            **kwargs,
+        )
+
+    def test_gate_without_same_step_lm_outputs_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            self.build(child_orientation_gate=MagicMock())
+
+    def test_parent_receives_the_gated_child_message(self) -> None:
+        gate = MagicMock()
+        gate.apply.return_value = sentinel.gated
+        monty = self.build(same_step_lm_outputs=True, child_orientation_gate=gate)
+        sm_output, child_output = MagicMock(), MagicMock()
+        sm_output.pass_message = True
+        child_output.pass_message = True
+        sentinel.gated.pass_message = True
+        monty.sensor_module_outputs = [sm_output]
+        monty.learning_module_outputs = [child_output, MagicMock()]
+
+        inputs = monty._collect_inputs_to_lm(1)
+
+        self.assertEqual(inputs, [sm_output, sentinel.gated])
+        gate.apply.assert_called_once_with(
+            child_output,
+            child_lm=self.child,
+            parent_lm=self.parent,
+            primary_target=None,
+        )
+        self.assertIs(monty.learning_module_outputs[0], child_output)
+
+    def test_withheld_child_message_is_not_gated(self) -> None:
+        gate = MagicMock()
+        monty = self.build(same_step_lm_outputs=True, child_orientation_gate=gate)
+        sm_output, child_output = MagicMock(), MagicMock()
+        sm_output.pass_message = True
+        child_output.pass_message = False
+        monty.sensor_module_outputs = [sm_output]
+        monty.learning_module_outputs = [child_output, MagicMock()]
+
+        inputs = monty._collect_inputs_to_lm(1)
+
+        self.assertEqual(inputs, [sm_output])
+        gate.apply.assert_not_called()
