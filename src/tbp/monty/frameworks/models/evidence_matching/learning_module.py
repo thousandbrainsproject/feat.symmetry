@@ -370,14 +370,11 @@ class EvidenceGraphLM(GraphLM):
     ) -> None:
         """Update the possible matches given an observation."""
         self._path_integrate(percepts)
-
         if is_location_only_step(percepts):
-            self._displace_hypotheses(percepts)
             return
 
         first_movement_detected = self._agent_moved_since_reset()
-        buffer_data = self._add_displacements(percepts)
-        self._append_to_buffer(buffer_data)
+        self._append_to_buffer(percepts)
         self.buffer.append_input_percepts(percepts)
 
         if first_movement_detected:
@@ -407,13 +404,10 @@ class EvidenceGraphLM(GraphLM):
     ) -> None:
         """Step without trying to recognize object (updating possible matches)."""
         self._path_integrate(percepts)
-
         if is_location_only_step(percepts):
-            self._displace_hypotheses(percepts)
             return
 
-        buffer_data = self._add_displacements(percepts)
-        self._append_to_buffer(buffer_data)
+        self._append_to_buffer(percepts)
         self.buffer.append_input_percepts(percepts)
 
     def receive_votes(self, vote_data):
@@ -933,6 +927,10 @@ class EvidenceGraphLM(GraphLM):
     def _path_integrate(self, percepts: Sequence[Message]) -> None:
         """Move the identity hypothesis by this step's displacement and frame change.
 
+        On a location-only step the object hypotheses are moved too, by the same
+        call. On other steps they are moved in `_update_evidence`, together with
+        the evidence update.
+
         Learning tracks one hypothesis of its own, `_input_pose`. It starts at
         the first sensed location with the identity rotation, and is moved by the
         same `displace_hypotheses` call as the object hypotheses. The buffer
@@ -941,9 +939,8 @@ class EvidenceGraphLM(GraphLM):
         the identity and its locations are the world locations; with a frame
         they unroll the surface.
 
-        Runs on every step, before hypotheses are displaced or the buffer is
-        appended to. Sets `_step_displacement`, the world displacement since the
-        last step (zero on the first sensed step), for those to use, and
+        Runs first on every step. Sets `_step_displacement`, the world
+        displacement since the last step (zero on the first sensed step), and
         `buffer.last_location` to the world location.
 
         Args:
@@ -975,19 +972,32 @@ class EvidenceGraphLM(GraphLM):
                 "input_pose",
                 frame_delta=self._frame_delta,
             )
+            if is_location_only_step(percepts):
+                for graph_id, hypotheses in self._hypotheses.items():
+                    self._hypotheses[graph_id] = (
+                        self.hypotheses_updater.displace_hypotheses(
+                            hypotheses,
+                            displacement,
+                            graph_id,
+                            frame_delta=self._frame_delta,
+                        )
+                    )
             self._step_displacement = displacement
         self.buffer.last_location = location.copy()
 
     def _append_to_buffer(self, percepts: Sequence[Message]) -> None:
         """Append percepts to the buffer as the identity hypothesis sensed them.
 
-        Percepts are stored as copies converted by `_to_input_frame`; the
-        original messages stay in world for evidence updates and telemetry.
-        The first channel's world location and pose are saved for votes.
+        Every percept gets this step's world displacement. Percepts are stored
+        as copies converted by `_to_input_frame`; the original messages stay in
+        world for evidence updates and telemetry. The first channel's world
+        location and pose are saved for votes.
 
         Args:
-            percepts: Percepts (with displacements) to store.
+            percepts: This step's percepts.
         """
+        for p in percepts:
+            p.set_displacement(self._step_displacement)
         sm_percepts = [p for p in percepts if p.is_from_sm()]
         world_location = location_mean(sm_percepts)
         self.buffer.append([self._to_input_frame(p, world_location) for p in percepts])
@@ -1052,38 +1062,6 @@ class EvidenceGraphLM(GraphLM):
             return None
         displacement = getattr(sm_percepts[0], "displacement", None)
         return None if displacement is None else displacement["displacement"]
-
-    def _add_displacements(self, percepts: Sequence[Message]) -> Sequence[Message]:
-        """Set this step's displacement from `_path_integrate` on all percepts.
-
-        Args:
-            percepts: Percepts to add displacements to.
-
-        Returns:
-            Percepts with displacements.
-        """
-        for p in percepts:
-            p.set_displacement(self._step_displacement)
-        return percepts
-
-    def _displace_hypotheses(self, percepts: Sequence[Message]) -> None:  # noqa: ARG002
-        """Displace all hypotheses by this step's displacement and frame change.
-
-        Evidence is not changed, so the MLH identity is invariant under
-        displacement. Does nothing before the first sensed step.
-
-        Args:
-            percepts: Percepts for the current location-only step.
-        """
-        if self._input_pose is None:
-            return
-        for graph_id, hypotheses in self._hypotheses.items():
-            self._hypotheses[graph_id] = self.hypotheses_updater.displace_hypotheses(
-                hypotheses,
-                self._step_displacement,
-                graph_id,
-                frame_delta=self._frame_delta,
-            )
 
     def _update_evidence(
         self,
