@@ -329,9 +329,11 @@ class EvidenceGraphLM(GraphLM):
         # the SM sends a frame.
         self._last_frame: npt.NDArray[np.float64] | None = None
         self._frame_delta: npt.NDArray[np.float64] | None = None
-        # This LM's location in the SM's frame. The graph stores it instead of the
-        # world location.
-        self._input_frame_location: npt.NDArray[np.float64] | None = None
+        # The identity hypothesis (see `_path_integrate`); None until the first
+        # sensed step. The buffer stores its locations.
+        self._input_pose: Hypotheses | None = None
+        # World displacement since the last step (see `_path_integrate`).
+        self._step_displacement: npt.NDArray[np.float64] | None = None
         # World location and pose at the last buffer append, for votes.
         self._world_sensed_pose: npt.NDArray[np.float64] | None = None
 
@@ -367,8 +369,7 @@ class EvidenceGraphLM(GraphLM):
         percepts: Sequence[Message],
     ) -> None:
         """Update the possible matches given an observation."""
-        self._update_frame(percepts)
-        self._update_input_frame_location(percepts)
+        self._path_integrate(percepts)
 
         if is_location_only_step(percepts):
             self._displace_hypotheses(percepts)
@@ -405,8 +406,7 @@ class EvidenceGraphLM(GraphLM):
         percepts: Sequence[Message],
     ) -> None:
         """Step without trying to recognize object (updating possible matches)."""
-        self._update_frame(percepts)
-        self._update_input_frame_location(percepts)
+        self._path_integrate(percepts)
 
         if is_location_only_step(percepts):
             self._displace_hypotheses(percepts)
@@ -498,8 +498,8 @@ class EvidenceGraphLM(GraphLM):
             # doesn't have anything new to communicate).
             vote = None
         else:
-            # World pose of the first sensor. With a frame, the buffer holds
-            # frame values instead.
+            # World pose of the first sensor. The buffer holds the identity
+            # hypothesis's values instead.
             sensed_pose = (
                 self.buffer.get_current_pose(input_channel="first")
                 if self._world_sensed_pose is None
@@ -930,53 +930,68 @@ class EvidenceGraphLM(GraphLM):
         )
         self._last_frame = frame
 
-    def _update_input_frame_location(self, percepts: Sequence[Message]) -> None:
-        """Update `_input_frame_location`, this LM's location in the SM's frame.
+    def _path_integrate(self, percepts: Sequence[Message]) -> None:
+        """Move the identity hypothesis by this step's displacement and frame change.
 
-        It starts at the first world location in the first frame, F_0^T @ y_0,
-        and adds each world step turned into the current frame, F_t^T @ step.
-        On a curved surface this unrolls the surface; with F = I it equals the
-        world location. Not tracked if the SM has no frame. Runs after
-        `_update_frame`, on every step.
+        Learning tracks one hypothesis of its own, `_input_pose`. It starts at
+        the first sensed location with the identity rotation, and is moved by the
+        same `displace_hypotheses` call as the object hypotheses. The buffer
+        stores its locations (see `_append_to_buffer`), so a learned model is the
+        object as this hypothesis traced it. Without a frame its rotation stays
+        the identity and its locations are the world locations; with a frame
+        they unroll the surface.
+
+        Runs on every step, before hypotheses are displaced or the buffer is
+        appended to. Sets `_step_displacement`, the world displacement since the
+        last step (zero on the first sensed step), for those to use, and
+        `buffer.last_location` to the world location.
 
         Args:
             percepts: This step's input messages.
         """
+        self._update_frame(percepts)
         sm_percepts = [p for p in percepts if p.is_from_sm()]
-        if (
-            not sm_percepts
-            or sm_percepts[0].sensor_to_world is None
-            or self._last_frame is None
-        ):
-            return
-        if self._input_frame_location is None:
-            self._input_frame_location = self._last_frame.T @ location_mean(sm_percepts)
-            return
-        displacement = self._sm_displacement(sm_percepts)
-        if displacement is not None:
-            self._input_frame_location = (
-                self._input_frame_location + self._last_frame.T @ displacement
+        location = location_mean(sm_percepts)
+        if self._input_pose is None:
+            if location is None or is_location_only_step(percepts):
+                return
+            self._input_pose = Hypotheses(
+                evidence=np.zeros(1),
+                locations=location[np.newaxis].copy(),
+                poses=np.eye(3)[np.newaxis],
+                possible=np.ones(1, dtype=bool),
             )
+            self._step_displacement = np.zeros(3)
+        else:
+            assert location is not None, (
+                "Should have at least one sensor module percept with location"
+            )
+            displacement = self._sm_displacement(sm_percepts)
+            if displacement is None:
+                displacement = location - self.buffer.last_location
+            self._input_pose = self.hypotheses_updater.displace_hypotheses(
+                self._input_pose,
+                displacement,
+                "input_pose",
+                frame_delta=self._frame_delta,
+            )
+            self._step_displacement = displacement
+        self.buffer.last_location = location.copy()
 
     def _append_to_buffer(self, percepts: Sequence[Message]) -> None:
-        """Append percepts to the buffer, in the SM's frame if it has one.
+        """Append percepts to the buffer as the identity hypothesis sensed them.
 
-        Without a frame, percepts are stored as they are. With one, SM percepts
-        are stored as copies in the frame (see `_to_input_frame`), and the
+        Percepts are stored as copies converted by `_to_input_frame`; the
         original messages stay in world for evidence updates and telemetry.
-        Then `buffer.last_location` is set back to the world location, which
-        displacements and the goal-attempt check expect, and the first
-        channel's world location and pose are saved for votes.
+        The first channel's world location and pose are saved for votes.
 
         Args:
             percepts: Percepts (with displacements) to store.
         """
-        if self._input_frame_location is None:
-            self.buffer.append(percepts)
-            return
-        self.buffer.append([self._to_input_frame(p) for p in percepts])
         sm_percepts = [p for p in percepts if p.is_from_sm()]
         world_location = location_mean(sm_percepts)
+        self.buffer.append([self._to_input_frame(p, world_location) for p in percepts])
+        # The buffer set this to the stored location; displacements need world.
         self.buffer.last_location = world_location.copy()
         channel = self.buffer.get_first_sensory_input_channel()
         first = next((p for p in sm_percepts if p.sender_id == channel), None)
@@ -986,25 +1001,34 @@ class EvidenceGraphLM(GraphLM):
         if pose is not None:
             self._world_sensed_pose = np.vstack([world_location, pose.value])
 
-    def _to_input_frame(self, percept: Message) -> Message:
-        """Copy a percept with its location and pose in the SM's frame.
+    def _to_input_frame(
+        self, percept: Message, world_location: npt.NDArray[np.float64]
+    ) -> Message:
+        """Copy a percept with its location and pose as the identity hypothesis.
 
         Args:
-            percept: Percept to convert. Returned unchanged if it carries no frame.
+            percept: Percept to convert.
+            world_location: Mean world location of this step's SM percepts.
 
         Returns:
-            A shallow copy with location `_input_frame_location` and pose rows
-            `@ F_t`.
+            A shallow copy. An SM percept's location becomes the identity
+            hypothesis's location plus its offset from `world_location`, turned
+            by the hypothesis's rotation. Pose vectors are turned by that
+            rotation. Both are unchanged while the rotation is the identity.
         """
-        if not percept.is_from_sm() or percept.sensor_to_world is None:
-            return percept
+        location = self._input_pose.locations[0]
+        rotation = self._input_pose.poses[0]
         converted = copy.copy(percept)
-        converted.location = self._input_frame_location.copy()
-        converted.morphological_features = dict(percept.morphological_features)
-        pose = converted.morphological_features.get("pose_vectors")
+        if percept.is_from_sm() and percept.location is not None:
+            converted.location = location + rotation @ (
+                percept.location - world_location
+            )
+        features = percept.morphological_features or {}
+        pose = features.get("pose_vectors")
         if isinstance(pose, (SurfacePoseVectors, OrientationMatrix)):
+            converted.morphological_features = dict(features)
             converted.morphological_features["pose_vectors"] = type(pose)(
-                pose.value @ percept.sensor_to_world
+                pose.value @ rotation.T
             )
         return converted
 
@@ -1013,6 +1037,9 @@ class EvidenceGraphLM(GraphLM):
         sm_percepts: Sequence[Message],
     ) -> npt.NDArray[np.float64] | None:
         """The world displacement sent by an SM that has a frame.
+
+        An SM with a frame sends its step along the surface (arc length).
+        Differencing world locations would give the shorter straight chord.
 
         Args:
             sm_percepts: This step's percepts from sensor modules.
@@ -1027,10 +1054,7 @@ class EvidenceGraphLM(GraphLM):
         return None if displacement is None else displacement["displacement"]
 
     def _add_displacements(self, percepts: Sequence[Message]) -> Sequence[Message]:
-        """Use the SM's displacement if it has a frame, else difference locations.
-
-        An SM with a frame sends its step along the surface (arc length).
-        Differencing world locations would give the shorter straight chord.
+        """Set this step's displacement from `_path_integrate` on all percepts.
 
         Args:
             percepts: Percepts to add displacements to.
@@ -1038,39 +1062,28 @@ class EvidenceGraphLM(GraphLM):
         Returns:
             Percepts with displacements.
         """
-        sm_displacement = self._sm_displacement([p for p in percepts if p.is_from_sm()])
-        if sm_displacement is None:
-            return super()._add_displacements(percepts)
         for p in percepts:
-            p.set_displacement(sm_displacement)
+            p.set_displacement(self._step_displacement)
         return percepts
 
-    def _displace_hypotheses(self, percepts: Sequence[Message]) -> None:
-        """Displace all hypotheses by the movement since the last location.
+    def _displace_hypotheses(self, percepts: Sequence[Message]) -> None:  # noqa: ARG002
+        """Displace all hypotheses by this step's displacement and frame change.
 
-        Evidence is not changed, so the MLH identity is invariant under displacement.
-        Poses are first rotated by this step's frame change, if any. Sets
-        `self.buffer.last_location` to the current world location.
+        Evidence is not changed, so the MLH identity is invariant under
+        displacement. Does nothing before the first sensed step.
 
         Args:
             percepts: Percepts for the current location-only step.
         """
-        if self.buffer.last_location is None:
+        if self._input_pose is None:
             return
-
-        sm_percepts = [p for p in percepts if p.is_from_sm()]
-        current_location = location_mean(sm_percepts)
-        assert current_location is not None, (
-            "Should have at least one sensor module percept with location"
-        )
-        displacement = self._sm_displacement(sm_percepts)
-        if displacement is None:
-            displacement = current_location - self.buffer.last_location
         for graph_id, hypotheses in self._hypotheses.items():
             self._hypotheses[graph_id] = self.hypotheses_updater.displace_hypotheses(
-                hypotheses, displacement, graph_id, frame_delta=self._frame_delta
+                hypotheses,
+                self._step_displacement,
+                graph_id,
+                frame_delta=self._frame_delta,
             )
-        self.buffer.last_location = current_location.copy()
 
     def _update_evidence(
         self,
