@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import threading
@@ -240,6 +241,11 @@ class EvidenceGraphLM(GraphLM):
             LM.
         hypotheses_updater_args: Dictionary of configuration parameters for the
             hypotheses updater.
+        output_pool_percent: If given, `get_alternative_outputs` offers the
+            orientations of all hypotheses of the most likely object whose evidence is
+            within this percentage of its highest evidence. The receiving LM chooses
+            among them: for each of its hypotheses when matching, and with the detected
+            rotation when learning. If None, only the most likely orientation is sent.
 
     Debugging Attributes:
         use_multithreading: Whether to calculate evidence updates for different
@@ -280,6 +286,7 @@ class EvidenceGraphLM(GraphLM):
         gsg: EvidenceGoalGenerator | None = None,
         hypotheses_updater_class: type[HypothesesUpdater] = DefaultHypothesesUpdater,
         hypotheses_updater_args: dict | None = None,
+        output_pool_percent: float | None = None,
         *args,
         **kwargs,
     ) -> None:
@@ -314,6 +321,8 @@ class EvidenceGraphLM(GraphLM):
         self.required_symmetry_evidence = required_symmetry_evidence
         # --- Model Params ---
         self.max_graph_size = max_graph_size
+        # --- Output Params ---
+        self.output_pool_percent = output_pool_percent
         # --- Debugging Params ---
         self.use_multithreading = use_multithreading
 
@@ -658,6 +667,46 @@ class EvidenceGraphLM(GraphLM):
             sender_type="LM",
         )
 
+    def get_alternative_outputs(self) -> list[Message]:
+        """Return the other orientations that could be sent, one message each.
+
+        Returns:
+            Copies of the output with the orientation of every other hypothesis in the
+            pool. Empty if `output_pool_percent` is not set or the output is withheld.
+        """
+        if self.output_pool_percent is None:
+            return []
+        output = self.get_output()
+        if not output.pass_message:
+            return []
+        graph_id, mlh_id = self.current_mlh["graph_id"], self.current_mlh["mlh_id"]
+        poses = np.asarray(self._hypotheses[graph_id].poses)
+        alternatives = []
+        for hypothesis_id in self._output_pool(graph_id, self.output_pool_percent):
+            if hypothesis_id == mlh_id:
+                continue
+            message = copy.copy(output)
+            message.morphological_features = {
+                **output.morphological_features,
+                "pose_vectors": OrientationMatrix(poses[hypothesis_id]),
+            }
+            alternatives.append(message)
+        return alternatives
+
+    def _output_pool(self, graph_id: str, pool_percent: float) -> npt.NDArray[np.int64]:
+        """Return the ids of an object's hypotheses near its highest evidence.
+
+        Args:
+            graph_id: The object.
+            pool_percent: Evidence window, in percent of the highest evidence.
+
+        Returns:
+            Hypothesis ids, shape (N,).
+        """
+        evidence = np.asarray(self._hypotheses[graph_id].evidence)
+        top = evidence.max()
+        return np.flatnonzero(evidence >= top - abs(top) * pool_percent / 100)
+
     def get_output_candidates(self, pool_percent: float) -> npt.NDArray[np.float64]:
         """Return the orientations that could stand in for the MLH in the output.
 
@@ -677,11 +726,8 @@ class EvidenceGraphLM(GraphLM):
         graph_id = mlh["graph_id"]
         if mlh["mlh_id"] is None or graph_id not in self._hypotheses:
             return np.empty((0, 3, 3))
-        hypotheses = self._hypotheses[graph_id]
-        evidence = np.asarray(hypotheses.evidence)
-        top = evidence.max()
-        in_pool = evidence >= top - abs(top) * pool_percent / 100
-        return np.asarray(hypotheses.poses)[in_pool]
+        in_pool = self._output_pool(graph_id, pool_percent)
+        return np.asarray(self._hypotheses[graph_id].poses)[in_pool]
 
     # ------------------ Getters & Setters ---------------------
     def set_detected_object(self, terminal_state):

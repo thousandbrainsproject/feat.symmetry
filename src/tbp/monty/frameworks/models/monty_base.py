@@ -159,6 +159,9 @@ class MontyBase(Monty):
             raise ValueError("child_orientation_gate needs same_step_lm_outputs.")
         self._child_orientation_gate = child_orientation_gate
         self.gated_lm_messages: dict[tuple[int, int], Message] = {}
+        self.learning_module_alternative_outputs: list[list[Message]] = [
+            [] for _ in self.learning_modules
+        ]
         """The gated message last delivered from child j to parent i, keyed by
         (i, j). For logging; empty without a gate."""
 
@@ -216,12 +219,17 @@ class MontyBase(Monty):
             sensor_module_outputs.append(sm_output)
         # Aggregate LM outputs here to be input to higher level LM at next step
         learning_module_outputs = []
+        learning_module_alternative_outputs = []
         for learning_module in self.learning_modules:
             lm_out = learning_module.get_output()
             learning_module_outputs.append(lm_out)
+            learning_module_alternative_outputs.append(
+                learning_module.get_alternative_outputs()
+            )
         self.sensor_module_outputs = sensor_module_outputs
         # TODO: Maybe combine the two?
         self.learning_module_outputs = learning_module_outputs
+        self.learning_module_alternative_outputs = learning_module_alternative_outputs
 
     def motor_only_step(
         self,
@@ -251,7 +259,19 @@ class MontyBase(Monty):
             sensory_inputs = self._collect_inputs_to_lm(i)
             getattr(self.learning_modules[i], self.step_type)(ctx, sensory_inputs)
             if self.same_step_lm_outputs:
-                self.learning_module_outputs[i] = self.learning_modules[i].get_output()
+                self._refresh_lm_outputs(i)
+
+    def _refresh_lm_outputs(self, lm_id: int) -> None:
+        """Replace an LM's outputs with those from its current state.
+
+        Args:
+            lm_id: Index of the LM.
+        """
+        learning_module = self.learning_modules[lm_id]
+        self.learning_module_outputs[lm_id] = learning_module.get_output()
+        self.learning_module_alternative_outputs[lm_id] = (
+            learning_module.get_alternative_outputs()
+        )
 
     def _collect_inputs_to_lm(self, lm_id: int) -> list[Message]:
         """Use sm_to_lm_matrix and lm_to_lm_matrix to collect inputs to LM i.
@@ -266,9 +286,14 @@ class MontyBase(Monty):
             self.sensor_module_outputs[j] for j in self.sm_to_lm_matrix[lm_id]
         ]
         if self.lm_to_lm_matrix is not None:
-            sensory_inputs_from_lms = [
-                self._gate_child_message(lm_id, j) for j in self.lm_to_lm_matrix[lm_id]
-            ]
+            sensory_inputs_from_lms = []
+            for j in self.lm_to_lm_matrix[lm_id]:
+                sensory_inputs_from_lms.append(self._gate_child_message(lm_id, j))
+                if self._child_orientation_gate is None:
+                    # The receiving LM chooses, instead of a gate.
+                    sensory_inputs_from_lms.extend(
+                        self.learning_module_alternative_outputs[j]
+                    )
         else:
             sensory_inputs_from_lms = []
         # Combine sensory inputs from SMs and LMs to LM i

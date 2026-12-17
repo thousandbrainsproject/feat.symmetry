@@ -330,6 +330,51 @@ class EvidenceLMTest(BaseGraphTest):
             "Candidates are the hypotheses within pool_percent of the top evidence.",
         )
 
+    def test_alternative_outputs_are_the_other_candidates_as_messages(self):
+        fake_obs_test = copy.deepcopy(self.fake_obs_learn)
+        graph_lm = self.get_elm_with_fake_object(self.fake_obs_learn)
+        graph_lm.mode = ExperimentMode.EVAL
+        graph_lm.reset_stm()
+        graph_lm.fixme_reset_ground_truth(primary_target=self.placeholder_target)
+        for observation in fake_obs_test:
+            graph_lm.add_lm_processing_to_buffer_stats(lm_processed=True)
+            graph_lm.matching_step(self.ctx, [observation])
+        graph_lm.terminal_state = "match"
+
+        self.assertEqual(
+            graph_lm.get_alternative_outputs(),
+            [],
+            "Should send only the most likely orientation by default.",
+        )
+
+        # 100% of the top evidence, so that there are alternatives to the MLH.
+        graph_lm.output_pool_percent = 100
+        output = graph_lm.get_output()
+        alternatives = graph_lm.get_alternative_outputs()
+        candidates = graph_lm.get_output_candidates(pool_percent=100)
+
+        self.assertGreater(len(alternatives), 0)
+        sent = np.array([m.get_pose_vectors().value for m in [output, *alternatives]])
+        np.testing.assert_allclose(
+            np.sort(sent.reshape(-1, 9), axis=0),
+            np.sort(candidates.reshape(-1, 9), axis=0),
+            atol=DEFAULT_TOLERANCE,
+            err_msg="The output and its alternatives should be all the candidates.",
+        )
+        for message in alternatives:
+            self.assertEqual(message.sender_id, output.sender_id)
+            self.assertTrue(message.pass_message)
+            self.assertEqual(
+                message.non_morphological_features, output.non_morphological_features
+            )
+
+        graph_lm.terminal_state = None
+        self.assertEqual(
+            graph_lm.get_alternative_outputs(),
+            [],
+            "Should send no alternatives to a message that is withheld.",
+        )
+
     def test_location_only_step_displaces_hypotheses_elm(self):
         """A location-only step displaces hypotheses without updating evidence.
 

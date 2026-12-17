@@ -411,6 +411,14 @@ class LearningModule(
     def get_output(self) -> Message | None:
         pass
 
+    def get_alternative_outputs(self) -> list[Message]:
+        """Return messages that could stand in for the one from `get_output`.
+
+        An LM that can't tell several hypotheses apart can offer them all to the LMs
+        above it. By default an LM has no alternatives.
+        """
+        return []
+
     @abc.abstractmethod
     def init_from_ltm(self) -> None:
         pass

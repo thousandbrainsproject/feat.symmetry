@@ -183,8 +183,7 @@ class MontyForGraphMatching(MontyBase):
                 if self.same_step_lm_outputs:
                     # Parents later in this loop see what this LM inferred from
                     # the current sensation, not the previous one.
-                    learning_module = self.learning_modules[i]
-                    self.learning_module_outputs[i] = learning_module.get_output()
+                    self._refresh_lm_outputs(i)
             else:
                 if self.step_type == "matching_step":
                     logger.info(f"Skipping step on learning module {i}")

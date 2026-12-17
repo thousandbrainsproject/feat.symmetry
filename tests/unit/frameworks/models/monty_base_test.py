@@ -122,6 +122,27 @@ class MontyBaseChildOrientationGateTest(unittest.TestCase):
         )
         self.assertIs(monty.learning_module_outputs[0], child_output)
 
+    def test_parent_receives_the_alternatives_only_without_a_gate(self) -> None:
+        alternatives = [MagicMock(pass_message=True), MagicMock(pass_message=True)]
+        sm_output = MagicMock(pass_message=True)
+        child_output = MagicMock(pass_message=True)
+        gate = MagicMock()
+        gate.apply.return_value = MagicMock(pass_message=True)
+
+        for child_gate, expected in (
+            (None, [sm_output, child_output, *alternatives]),
+            (gate, [sm_output, gate.apply.return_value]),
+        ):
+            with self.subTest(gate=child_gate is not None):
+                monty = self.build(
+                    same_step_lm_outputs=True, child_orientation_gate=child_gate
+                )
+                monty.sensor_module_outputs = [sm_output]
+                monty.learning_module_outputs = [child_output, MagicMock()]
+                monty.learning_module_alternative_outputs = [alternatives, []]
+
+                self.assertEqual(monty._collect_inputs_to_lm(1), expected)
+
     def test_withheld_child_message_is_not_gated(self) -> None:
         gate = MagicMock()
         monty = self.build(same_step_lm_outputs=True, child_orientation_gate=gate)
