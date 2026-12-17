@@ -164,7 +164,9 @@ class MontyForGraphMatching(MontyBase):
                 self._set_stepwise_targets(self.learning_modules[i], sensory_inputs)
 
                 if self.step_type == "matching_step":
-                    input_channels = [obs.sender_id for obs in sensory_inputs]
+                    input_channels = list(
+                        dict.fromkeys(obs.sender_id for obs in sensory_inputs)
+                    )
                     logger.info(
                         f"Sending input from {input_channels}"
                         f" to {self.learning_modules[i].learning_module_id}"

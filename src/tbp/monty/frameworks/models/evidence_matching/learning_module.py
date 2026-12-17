@@ -53,6 +53,33 @@ class InvalidEvidenceThresholdConfig(ValueError):
     pass
 
 
+def split_alternatives(
+    percepts: Sequence[Message],
+) -> tuple[list[Message], dict[str, npt.NDArray[np.float64]]]:
+    """Separate the alternatives that LMs sent from one percept per sender.
+
+    A child LM that can't tell its orientations apart sends several messages in a
+    step: its most likely orientation first, then the alternatives.
+
+    Args:
+        percepts: All percepts of a step.
+
+    Returns:
+        The first percept of each sender, and the orientations from all messages of
+        the senders that sent more than one, shape (N, 3, 3), by sender.
+    """
+    by_sender: dict[str, list[Message]] = {}
+    for percept in percepts:
+        by_sender.setdefault(percept.sender_id, []).append(percept)
+    first_percepts = [messages[0] for messages in by_sender.values()]
+    pose_candidates = {
+        sender: np.array([message.get_pose_vectors().value for message in messages])
+        for sender, messages in by_sender.items()
+        if len(messages) > 1
+    }
+    return first_percepts, pose_candidates
+
+
 def evidence_update_threshold(
     evidence_threshold_config: float | str,
     x_percent_threshold: float | str,
@@ -361,9 +388,7 @@ class EvidenceGraphLM(GraphLM):
             return
 
         first_movement_detected = self._agent_moved_since_reset()
-        buffer_data = self._add_displacements(percepts)
-        self.buffer.append(buffer_data)
-        self.buffer.append_input_percepts(percepts)
+        first_percepts = self._append_to_buffer(percepts)
 
         if first_movement_detected:
             logger.debug("performing matching step.")
@@ -380,7 +405,7 @@ class EvidenceGraphLM(GraphLM):
             self.set_individual_ts(terminal_state="no_match")
 
         if self.gsg is not None:
-            self.gsg.step(ctx, feature_percepts)
+            self.gsg.step(ctx, [p for p in first_percepts if p.process_features_in_lm])
 
         stats = self.collect_stats_to_save()
         self.buffer.update_stats(stats, append=self.has_detailed_logger)
@@ -395,9 +420,37 @@ class EvidenceGraphLM(GraphLM):
             self._displace_hypotheses(percepts)
             return
 
-        buffer_data = self._add_displacements(percepts)
-        self.buffer.append(buffer_data)
-        self.buffer.append_input_percepts(percepts)
+        self._append_to_buffer(percepts)
+
+    def _append_to_buffer(self, percepts: Sequence[Message]) -> list[Message]:
+        """Add a step's percepts to the buffer, with one row per sender.
+
+        Args:
+            percepts: All percepts of the step.
+
+        Returns:
+            The first percept of each sender, with displacements.
+        """
+        first_percepts, _ = split_alternatives(percepts)
+        self.buffer.append(self._add_displacements(first_percepts))
+        self.buffer.append_input_percepts(first_percepts)
+        return first_percepts
+
+    def _select_features_to_use(self, percepts: Sequence[Message]) -> dict[str, dict]:
+        """Extract the features to match, with all orientations a sender offered.
+
+        Args:
+            percepts: All percepts of the step.
+
+        Returns:
+            Features by input channel. Channels that sent alternatives also have
+            "pose_candidates", shape (N, 3, 3), for each hypothesis to choose from.
+        """
+        first_percepts, pose_candidates = split_alternatives(percepts)
+        features_to_use = super()._select_features_to_use(first_percepts)
+        for input_channel, candidates in pose_candidates.items():
+            features_to_use[input_channel]["pose_candidates"] = candidates
+        return features_to_use
 
     def receive_votes(self, vote_data):
         """Get evidence count votes and use to update own evidence counts.

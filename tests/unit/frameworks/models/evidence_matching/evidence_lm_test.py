@@ -16,17 +16,19 @@ from typing import Literal
 from unittest.mock import MagicMock, call, patch, sentinel
 
 import numpy as np
+import numpy.typing as npt
 from hypothesis import given
 from hypothesis import strategies as st
 from omegaconf import OmegaConf
 
 from tbp.monty.cmp import Message
+from tbp.monty.context import RuntimeContext
 from tbp.monty.frameworks.experiments.mode import ExperimentMode
 from tbp.monty.frameworks.models.evidence_matching.learning_module import (
     EvidenceGraphLM,
 )
 from tbp.monty.frameworks.models.goal_generation import EvidenceGoalGenerator
-from tbp.monty.geometry import Rotation, SurfacePoseVectors
+from tbp.monty.geometry import OrientationMatrix, Rotation, SurfacePoseVectors
 from tests import HYDRA_ROOT
 from tests.unit.resources.unit_test_utils import BaseGraphTest
 
@@ -1043,3 +1045,93 @@ class MlhOnModelTest(unittest.TestCase):
             self.assertEqual(kwargs, {"num_neighbors": 1, "return_distance": True})
 
         self.assertEqual(on_model, mlh_on_model_case.mlh_on_model)
+
+
+class SeveralMessagesFromAChildTest(BaseGraphTest):
+    """A parent LM that gets several orientations from a child in one step."""
+
+    CHILD = "learning_module_0"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ctx = RuntimeContext(rng=np.random.RandomState(42))
+        features = {"hsv": [0.1, 1, 1], "object_id": 1}
+        self.lm = EvidenceGraphLM(
+            max_match_distance=0.01,
+            tolerances={
+                "patch": {"hsv": np.array([0.1, 1, 1])},
+                self.CHILD: {"object_id": features["object_id"]},
+            },
+            feature_weights={},
+            hypotheses_updater_args={},
+        )
+        self.lm.mode = ExperimentMode.TRAIN
+
+    def sensed(self, location: list[float]) -> Message:
+        return Message(
+            location=np.array(location),
+            morphological_features={
+                "pose_vectors": SurfacePoseVectors(np.eye(3)),
+                "pose_fully_defined": True,
+                "on_object": 1,
+            },
+            non_morphological_features={"hsv": np.array([0.5, 1.0, 1.0])},
+            confidence=1,
+            pass_message=True,
+            process_features_in_lm=True,
+            sender_id="patch",
+            sender_type="SM",
+        )
+
+    def from_child(self, orientations: npt.NDArray[np.float64]) -> list[Message]:
+        return [
+            Message(
+                location=None,
+                morphological_features={
+                    "pose_vectors": OrientationMatrix(orientation),
+                    "pose_fully_defined": False,
+                    "on_object": 1,
+                },
+                non_morphological_features={"object_id": 7.0},
+                confidence=1,
+                pass_message=True,
+                process_features_in_lm=True,
+                sender_id=self.CHILD,
+                sender_type="LM",
+            )
+            for orientation in orientations
+        ]
+
+    def test_only_the_first_message_of_a_child_is_buffered(self) -> None:
+        orientations = Rotation.random(4).as_matrix()
+
+        self.lm.exploratory_step(
+            self.ctx, [self.sensed([0, 0, 0]), *self.from_child(orientations)]
+        )
+
+        self.assertEqual(len(self.lm.buffer), 1)
+        np.testing.assert_allclose(
+            self.lm.buffer.features[self.CHILD]["pose_vectors"],
+            orientations[0].reshape(1, 9),
+        )
+        self.assertEqual(len(self.lm.buffer.get_all_input_percepts()[0]), 2)
+
+    def test_every_message_of_a_child_is_used_for_matching(self) -> None:
+        orientations = Rotation.random(4).as_matrix()
+        sensed = self.sensed([0, 0, 0])
+
+        several = self.lm._select_features_to_use(
+            [sensed, *self.from_child(orientations)]
+        )
+        one = self.lm._select_features_to_use(
+            [sensed, *self.from_child(orientations[:1])]
+        )
+
+        np.testing.assert_array_equal(
+            several[self.CHILD]["pose_candidates"], orientations
+        )
+        np.testing.assert_array_equal(
+            several[self.CHILD]["pose_vectors"].value, orientations[0]
+        )
+        self.assertNotIn("pose_candidates", one[self.CHILD])
+        self.assertNotIn("pose_candidates", several["patch"])
