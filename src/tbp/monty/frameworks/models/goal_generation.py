@@ -748,9 +748,8 @@ class EvidenceGoalGenerator(GraphGoalGenerator):
 
         object_rot = target_info["hypothesis_to_test"]["rotation"].inv()
 
-        target_location_global_frame = sensory_input.location + object_rot.apply(
-            displacement
-        )
+        rotated_disp = object_rot.apply(displacement)
+        target_location_global_frame = sensory_input.location + rotated_disp
 
         target_surface_normal_global_frame = object_rot.apply(
             target_info["target_surface_normal"]
