@@ -899,7 +899,7 @@ class GraphLM(LearningModule):
 
         self.graph_memory.update_memory(
             locations=self.buffer.get_all_locations_on_object(),
-            features=self.buffer.get_all_features_on_object(),
+            features=self._features_to_store(),
             graph_id=self.detected_object,
             object_location_rel_body=self.buffer.stats["detected_location_rel_body"],
             location_rel_model=self.buffer.stats["detected_location_on_model"],
@@ -908,6 +908,10 @@ class GraphLM(LearningModule):
             else None,
             pose_vector_types=self.buffer.pose_vector_types,
         )
+
+    def _features_to_store(self) -> dict[str, dict[str, npt.NDArray]]:
+        """Return the buffered features to update memory with, by input channel."""
+        return self.buffer.get_all_features_on_object()
 
     def _update_target_graph_mapping(self, detected_object, target_object):
         """Update dicts that keep track which graphs were built from which objects."""

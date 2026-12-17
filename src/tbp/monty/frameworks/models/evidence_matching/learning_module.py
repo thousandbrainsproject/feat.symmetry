@@ -41,6 +41,7 @@ from tbp.monty.frameworks.utils.graph_matching_utils import (
     add_pose_features_to_tolerances,
     get_scaled_evidences,
 )
+from tbp.monty.frameworks.utils.spatial_arithmetics import closest_orientation
 from tbp.monty.geometry import OrientationMatrix, Rotation
 from tbp.monty.runtime import is_location_only_step
 
@@ -425,15 +426,20 @@ class EvidenceGraphLM(GraphLM):
     def _append_to_buffer(self, percepts: Sequence[Message]) -> list[Message]:
         """Add a step's percepts to the buffer, with one row per sender.
 
+        The parent's rotation isn't settled until the end of the episode, so when
+        learning, the alternatives are kept for `_features_to_store` to choose from.
+
         Args:
             percepts: All percepts of the step.
 
         Returns:
             The first percept of each sender, with displacements.
         """
-        first_percepts, _ = split_alternatives(percepts)
+        first_percepts, pose_candidates = split_alternatives(percepts)
         self.buffer.append(self._add_displacements(first_percepts))
         self.buffer.append_input_percepts(first_percepts)
+        if pose_candidates and self.mode is ExperimentMode.TRAIN:
+            self.buffer.add_pose_candidates(pose_candidates)
         return first_percepts
 
     def _select_features_to_use(self, percepts: Sequence[Message]) -> dict[str, dict]:
@@ -451,6 +457,31 @@ class EvidenceGraphLM(GraphLM):
         for input_channel, candidates in pose_candidates.items():
             features_to_use[input_channel]["pose_candidates"] = candidates
         return features_to_use
+
+    def _features_to_store(self) -> dict[str, dict[str, npt.NDArray]]:
+        """Return the buffered features, with one orientation chosen per step.
+
+        Where a child offered several orientations, the one that is closest to
+        identity in this LM's model is stored. The model stores X P^T for a child
+        orientation X and the detected rotation P, whose angle to identity is the angle
+        between X and P. So the choice can be made here, before
+        `apply_rf_transform_to_points` rotates all features into the model. A new
+        object is stored unrotated, so there P is identity.
+
+        Returns:
+            Features by input channel.
+        """
+        features = super()._features_to_store()
+        is_rotated = (
+            self.detected_object in self.graph_memory.get_memory_ids()
+            and self.detected_rotation_r is not None
+        )
+        reference = self.detected_rotation_r.as_matrix() if is_rotated else np.eye(3)
+        for channel, by_row in self.buffer.get_pose_candidates_on_object().items():
+            for row, candidates in by_row.items():
+                chosen = candidates[closest_orientation(candidates, reference)]
+                features[channel]["pose_vectors"][row] = chosen.flatten()
+        return features
 
     def receive_votes(self, vote_data):
         """Get evidence count votes and use to update own evidence counts.

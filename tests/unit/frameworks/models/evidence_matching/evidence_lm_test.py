@@ -29,6 +29,7 @@ from tbp.monty.frameworks.models.evidence_matching.learning_module import (
 )
 from tbp.monty.frameworks.models.goal_generation import EvidenceGoalGenerator
 from tbp.monty.geometry import OrientationMatrix, Rotation, SurfacePoseVectors
+from tbp.monty.math import DEFAULT_TOLERANCE
 from tests import HYDRA_ROOT
 from tests.unit.resources.unit_test_utils import BaseGraphTest
 
@@ -1050,6 +1051,7 @@ class MlhOnModelTest(unittest.TestCase):
 class SeveralMessagesFromAChildTest(BaseGraphTest):
     """A parent LM that gets several orientations from a child in one step."""
 
+    OBJECT = "parent_object"
     CHILD = "learning_module_0"
 
     def setUp(self) -> None:
@@ -1102,6 +1104,32 @@ class SeveralMessagesFromAChildTest(BaseGraphTest):
             for orientation in orientations
         ]
 
+    def learn(
+        self, orientations: npt.NDArray[np.float64], parent_rotation: Rotation
+    ) -> None:
+        """Run a supervised episode of three steps and store it.
+
+        The sensor is at the same three points of the object in every episode. The
+        child offers all `orientations`, except on the second step, when it is silent.
+        """
+        self.lm.reset_stm()
+        for step, location in enumerate([[0, 0, 0], [0.02, 0, 0], [0, 0.03, 0]]):
+            in_body = parent_rotation.apply(np.array(location, dtype=float))
+            percepts = [self.sensed(in_body)]
+            if step != 1:
+                percepts += self.from_child(orientations)
+            self.lm.exploratory_step(self.ctx, percepts)
+        self.lm.detected_object = self.OBJECT
+        self.lm.detected_rotation_r = parent_rotation.inv()
+        self.lm.buffer.stats["detected_location_rel_body"] = np.zeros(3)
+        self.lm.buffer.stats["detected_location_on_model"] = np.zeros(3)
+        self.lm.update_ltm_from_stm()
+
+    def stored_orientations(self) -> npt.NDArray[np.float64]:
+        graph = self.lm.graph_memory.get_graph(self.OBJECT, self.CHILD)
+        start, end = graph.feature_mapping["pose_vectors"]
+        return np.asarray(graph.x)[:, start:end].reshape(-1, 3, 3)
+
     def test_only_the_first_message_of_a_child_is_buffered(self) -> None:
         orientations = Rotation.random(4).as_matrix()
 
@@ -1135,3 +1163,32 @@ class SeveralMessagesFromAChildTest(BaseGraphTest):
         )
         self.assertNotIn("pose_candidates", one[self.CHILD])
         self.assertNotIn("pose_candidates", several["patch"])
+
+    def test_learning_stores_the_orientation_closest_to_identity_in_the_model(
+        self,
+    ) -> None:
+        # The child fits at four angles, and first sends one that is not the answer.
+        fits_at = Rotation.from_euler(
+            "z", [[180], [90], [0], [270]], degrees=True
+        ).as_matrix()
+
+        # The first episode of an object is stored unrotated, the next is rotated.
+        for angle in (0, 90):
+            self.learn(fits_at, Rotation.from_euler("z", [angle], degrees=True))
+
+            stored = self.stored_orientations()
+            np.testing.assert_allclose(
+                stored,
+                np.tile(np.eye(3), (len(stored), 1, 1)),
+                atol=DEFAULT_TOLERANCE,
+                err_msg=f"Parent rotated by {angle} degrees.",
+            )
+
+    def test_without_alternatives_the_orientation_is_stored_as_sent(self) -> None:
+        orientation = Rotation.from_euler("z", [[180]], degrees=True).as_matrix()
+
+        self.learn(orientation, Rotation.from_euler("z", [0], degrees=True))
+
+        np.testing.assert_allclose(
+            self.stored_orientations()[0], orientation[0], atol=DEFAULT_TOLERANCE
+        )

@@ -55,6 +55,9 @@ class FeatureAtLocationBuffer:
         self.features = {}
         self.on_object = []
         self.input_percepts = []
+        # For each input channel, the orientations it offered at a step, shape
+        # (N, 3, 3), keyed by step. Only steps with more than one orientation.
+        self.pose_candidates: dict[str, dict[int, npt.NDArray[np.float64]]] = {}
 
         self.last_location = None
         self.displacements = {}
@@ -156,6 +159,35 @@ class FeatureAtLocationBuffer:
         self._store_displacement_and_location(percepts)
 
         self.on_object.append(any_obs_on_obj)  # TODO S: remove?
+
+    def add_pose_candidates(
+        self, pose_candidates: dict[str, npt.NDArray[np.float64]]
+    ) -> None:
+        """Add the orientations that channels offered at the last appended step.
+
+        Args:
+            pose_candidates: Orientations of shape (N, 3, 3), by input channel.
+        """
+        for input_channel, candidates in pose_candidates.items():
+            by_step = self.pose_candidates.setdefault(input_channel, {})
+            by_step[len(self) - 1] = candidates
+
+    def get_pose_candidates_on_object(
+        self,
+    ) -> dict[str, dict[int, npt.NDArray[np.float64]]]:
+        """Get the pose candidates, keyed like the rows of the on-object features.
+
+        Returns:
+            For each input channel, the orientations offered at a step, keyed by the
+            step's row in `get_all_features_on_object`.
+        """
+        steps = self._global_on_object_mask()
+        return {
+            input_channel: {
+                row: by_step[step] for row, step in enumerate(steps) if step in by_step
+            }
+            for input_channel, by_step in self.pose_candidates.items()
+        }
 
     def append_input_percepts(self, input_percept: Message) -> None:
         self.input_percepts.append(input_percept)
