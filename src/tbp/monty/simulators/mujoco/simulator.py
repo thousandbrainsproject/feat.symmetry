@@ -226,13 +226,16 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         self._create_agents()
         self.model = self.spec.compile()
         self.data = MjData(self.model)
+        self._configure_rendering()
         # Step the simulation so the agents are in their initial positions.
         mj_forward(self.model, self.data)
 
     def _recompile(self) -> None:
         """Recompile the MuJoCo model while retaining any state data."""
         self.model, self.data = self.spec.recompile(self.model, self.data)
-        # The renderers have to be recreated when the model is updated.
+        # The rendering has to be reconfigured and the renderers have to be
+        # recreated when the model is updated.
+        self._configure_rendering()
         self._close_renderers()
         # Step the simulation so any newly added objects are in their initial positions.
         mj_forward(self.model, self.data)
@@ -258,6 +261,14 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         # issues we were getting with the default znear of `0.01`.
         self.spec.visual.map.znear = 0.005
         self.spec.visual.map.zfar = 500.0
+
+    def _configure_rendering(self) -> None:
+        # Disable shadow maps to speed up software rendering. We don't
+        # need them with the YCB set, as the object textures already contain
+        # shadows in the image.
+        self.model.vis.quality.shadowsize = 0
+        # Disable multi-sample antialiasing on the offscreen buffer.
+        self.model.vis.quality.offsamples = 0
 
     def _configure_lights(self) -> None:
         """Configure the lights as needed.
@@ -366,7 +377,6 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         rotation: QuaternionWXYZ = IDENTITY_QUATERNION,
         scale: VectorXYZ = ONES_VECTOR,
         semantic_id: SemanticID | None = None,
-        primary_target_object: ObjectID | None = None,
     ) -> ObjectInfo:
         obj_name = f"{name}_{self._object_count}"
 

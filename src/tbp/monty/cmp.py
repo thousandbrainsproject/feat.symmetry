@@ -16,7 +16,11 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 import numpy.typing as npt
 
-from tbp.monty.geometry import GazeDirection, OrientationMatrix, SurfacePoseVectors
+from tbp.monty.geometry import (
+    OrientationMatrix,
+    SurfaceNormal,
+    SurfacePoseVectors,
+)
 
 
 class Message:
@@ -96,8 +100,11 @@ class Message:
                 if feature == "pose_vectors":
                     feat_val = np.round(feat_val.value, 3)
                     repr_string += f"       {feature}: \n"
-                    for vector in feat_val:
-                        repr_string += f"           {vector}\n"
+                    if feat_val.ndim == 1:
+                        repr_string += f"           {feat_val}\n"
+                    else:
+                        for vector in feat_val:
+                            repr_string += f"           {vector}\n"
                 else:
                     repr_string += f"       {feature}: {feat_val}\n"
         repr_string += "   Non-Morphological Features: \n"
@@ -130,13 +137,18 @@ class Message:
         if translation is not None:
             self.location += translation
         if rotation is not None:
-            # TODO: Replace with match statement
             pose_vectors = self.morphological_features["pose_vectors"]
-            if isinstance(pose_vectors, GazeDirection):
-                raise TypeError("Cannot transform GazeDirection")
-            self.morphological_features["pose_vectors"] = type(pose_vectors)(
-                np.dot(rotation, self.morphological_features["pose_vectors"].value)
-            )
+            match pose_vectors:
+                case SurfacePoseVectors(value=vectors):
+                    self.morphological_features["pose_vectors"] = SurfacePoseVectors(
+                        np.dot(rotation, vectors)
+                    )
+                case OrientationMatrix(value=matrix):
+                    self.morphological_features["pose_vectors"] = OrientationMatrix(
+                        np.dot(rotation, matrix)
+                    )
+                case _:
+                    raise TypeError(f"Cannot transform {type(pose_vectors).__name__}")
 
     def set_displacement(self, displacement, ppf=None):
         """Add displacement (represented as dict) to message.
@@ -171,20 +183,24 @@ class Message:
         return feature_val
 
     def surface_normal(self) -> npt.NDArray[np.float64]:
-        """Return the SurfacePoseVectors surface normal vector.
+        """Return the surface normal vector.
 
         Raises:
-            ValueError: If message does not have SurfacePoseVectors
+            TypeError: If message does not have SurfacePoseVectors or SurfaceNormal
+            ValueError: If message does not have pose vectors
         """
         if "pose_vectors" not in self.morphological_features:
-            raise ValueError("Message does not have SurfacePoseVectors")
+            raise ValueError("Message does not have pose vectors")
 
-        # TODO: Replace with match statement
-        pose_vectors = self.morphological_features["pose_vectors"]
-        if isinstance(pose_vectors, SurfacePoseVectors):
-            return pose_vectors.surface_normal
-
-        raise ValueError("Message does not have SurfacePoseVectors")
+        match self.morphological_features["pose_vectors"]:
+            case SurfacePoseVectors(surface_normal=surface_normal):
+                return surface_normal
+            case SurfaceNormal(value):
+                return value
+            case _:
+                raise TypeError(
+                    "Message does not have SurfacePoseVectors or SurfaceNormal"
+                )
 
     def get_pose_vectors(self):
         """Return the pose vectors."""
@@ -201,14 +217,14 @@ class Message:
         if "pose_vectors" not in self.morphological_features:
             raise ValueError("Message does not have SurfacePoseVectors")
 
-        # TODO: Replace with match statement
-        pose_vectors = self.morphological_features["pose_vectors"]
-        if isinstance(pose_vectors, SurfacePoseVectors):
-            return (
-                pose_vectors.principal_curvature_1,
-                pose_vectors.principal_curvature_2,
-            )
-        raise ValueError("Message does not have SurfacePoseVectors")
+        match self.morphological_features["pose_vectors"]:
+            case SurfacePoseVectors(
+                principal_curvature_1=curvature_1,
+                principal_curvature_2=curvature_2,
+            ):
+                return curvature_1, curvature_2
+            case _:
+                raise ValueError("Message does not have SurfacePoseVectors")
 
     def get_on_object(self):
         """Return whether we think we are on the object or not.
@@ -229,10 +245,10 @@ class Message:
         )
         assert isinstance(
             self.morphological_features["pose_vectors"],
-            (SurfacePoseVectors, OrientationMatrix, GazeDirection),
+            (SurfacePoseVectors, SurfaceNormal, OrientationMatrix),
         ), (
-            "pose_vectors must be an instance of SurfacePoseVectors, OrientationMatrix,"
-            " or GazeDirection but type is "
+            "pose_vectors must be an instance of SurfacePoseVectors, SurfaceNormal, "
+            "or OrientationMatrix but type is "
             f"{type(self.morphological_features['pose_vectors'])}"
         )
         assert "pose_fully_defined" in self.morphological_features
@@ -350,10 +366,10 @@ class Goal(Message):
             )
             assert isinstance(
                 self.morphological_features["pose_vectors"],
-                (SurfacePoseVectors, OrientationMatrix, GazeDirection),
+                (SurfacePoseVectors, SurfaceNormal, OrientationMatrix),
             ), (
                 "pose_vectors must be an instance of SurfacePoseVectors, "
-                "OrientationMatrix, or GazeDirection but type is "
+                "SurfaceNormal, or OrientationMatrix but type is "
                 f"{type(self.morphological_features['pose_vectors'])}"
             )
             assert "pose_fully_defined" in self.morphological_features

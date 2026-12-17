@@ -44,7 +44,6 @@ from tbp.monty.frameworks.actions.actions import (
 from tbp.monty.frameworks.agents import AgentID
 from tbp.monty.frameworks.environment_utils.transforms import (
     DepthTo3DLocations,
-    MissingToMaxDepth,
 )
 from tbp.monty.frameworks.environments.environment import SemanticID
 from tbp.monty.frameworks.experiments.mode import ExperimentMode
@@ -59,9 +58,10 @@ from tbp.monty.frameworks.models.goal_generation import (
     EvidenceGoalGenerator,
 )
 from tbp.monty.frameworks.models.motor_policies import (
-    JumpToGoal,
+    JumpToObserveGoal,
     PolicyStatus,
     SurfacePolicyCurvatureInformed,
+    derive_set_agent_pose_for_jump_from_goal,
 )
 from tbp.monty.frameworks.models.motor_system_state import (
     AgentState,
@@ -69,12 +69,14 @@ from tbp.monty.frameworks.models.motor_system_state import (
 )
 from tbp.monty.frameworks.models.sensor_modules import CameraSM
 from tbp.monty.frameworks.sensors import Resolution2D, SensorConfig, SensorID
-from tbp.monty.geometry import GazeDirection, Rotation, SurfacePoseVectors
+from tbp.monty.geometry import Rotation, SurfaceNormal, SurfacePoseVectors
 from tbp.monty.hydra import instantiate_experiment
 from tbp.monty.math import EulerAnglesXYZ, VectorXYZ
 from tbp.monty.simulators.mujoco.agents import DistantAgent
 from tbp.monty.simulators.mujoco.simulator import MuJoCoSimulator
 from tests import HYDRA_ROOT
+
+DISPLACEMENT_SCALING = 1.5
 
 
 class BasicPolicyTest(unittest.TestCase):
@@ -161,8 +163,8 @@ class AdvancedPolicyTest(unittest.TestCase):
             self.rotated_cube_view_cfg = hydra_config("rotated_cube_view")
 
             self.policy_cfg_fragment = hydra.compose(
-                config_name="monty/motor_system_config/policy/test_surface_curvature_informed"
-            ).monty.motor_system_config.policy
+                config_name="monty/motor_system/policy/test_surface_curvature_informed"
+            ).monty.motor_system.policy
 
         # ==== Setup fake observations for testing principal-curvature policies ====
         fake_sender_id = "patch"
@@ -235,21 +237,19 @@ class AdvancedPolicyTest(unittest.TestCase):
             Message(**fp_2_corrupt_z),
         ]
 
-    def initialize_lm_with_gsg(self) -> tuple[EvidenceGraphLM, dict[str, int | float]]:
+    def initialize_lm_with_gsg(self) -> EvidenceGraphLM:
         """Sets up an LM with a goal generator for testing.
 
         Returns:
             graph_lm: Created evidence graph LM instance
-            gsg_args: Goal generator arguments for reference
         """
         gsg_args = dict(
             elapsed_steps_factor=10,
             min_post_goal_success_steps=5,
             x_percent_scale_factor=0.75,
-            desired_object_distance=0.025,
         )
 
-        graph_lm = EvidenceGraphLM(
+        return EvidenceGraphLM(
             max_match_distance=0.005,
             tolerances={
                 "patch": {
@@ -264,7 +264,6 @@ class AdvancedPolicyTest(unittest.TestCase):
             },
             gsg=EvidenceGoalGenerator(**gsg_args),
         )
-        return graph_lm, gsg_args
 
     def test_touch_object_basic_surf_agent(self) -> None:
         """Test ability to move a surface agent to touch an object.
@@ -276,11 +275,11 @@ class AdvancedPolicyTest(unittest.TestCase):
         moves forward
         """
         agent_id = self.surf_poor_initial_view_cfg.experiment.config.monty_config[
-            "motor_system_config"
+            "motor_system"
         ].policy_selector.policy.agent_id
         target_closest_point = (
             self.surf_poor_initial_view_cfg.experiment.config.monty_config[
-                "motor_system_config"
+                "motor_system"
             ].policy_selector.policy.desired_object_distance
         )
         exp = instantiate_experiment(self.surf_poor_initial_view_cfg.experiment)
@@ -939,9 +938,12 @@ class AdvancedPolicyTest(unittest.TestCase):
 
         Returns:
             motor_goal_location: Motor goal location
-            motor_goal_pose: Motor goal 0th pose vector
+            motor_goal_surface_normal: Motor goal surface normal
             target_loc: Target location
             agent_direction: Agent direction
+
+        Raises:
+            TypeError: If goal pose vectors are not SurfacePoseVectors or SurfaceNormal
         """
         # --- Determine the motor-goal ---
 
@@ -1006,7 +1008,9 @@ class AdvancedPolicyTest(unittest.TestCase):
         )
 
         # Determine coordinates from goal.
-        set_agent_pose = policy._derive_set_agent_pose_from_goal(motor_goal)
+        set_agent_pose = derive_set_agent_pose_for_jump_from_goal(
+            motor_goal, policy.agent_id, policy.desired_object_distance
+        )
         target_loc = set_agent_pose.location
         target_quat = set_agent_pose.rotation_quat
 
@@ -1017,9 +1021,19 @@ class AdvancedPolicyTest(unittest.TestCase):
         agent_direction = resulting_rot.apply(np.array([0, 0, -1]))
 
         assert motor_goal.location is not None
+        match motor_goal.morphological_features["pose_vectors"]:
+            case SurfacePoseVectors(surface_normal=surface_normal):
+                motor_goal_surface_normal = surface_normal
+            case SurfaceNormal(value):
+                motor_goal_surface_normal = value
+            case _:
+                raise TypeError(
+                    "Goal pose vectors must be one of SurfacePoseVectors or "
+                    "SurfaceNormal"
+                )
         return (
             motor_goal.location,
-            motor_goal.morphological_features["pose_vectors"].direction,
+            motor_goal_surface_normal,
             target_loc,
             agent_direction,
         )
@@ -1029,7 +1043,7 @@ class AdvancedPolicyTest(unittest.TestCase):
 
         Should work across a variety of parameter settings.
         """
-        lm, gsg_args = self.initialize_lm_with_gsg()
+        lm = self.initialize_lm_with_gsg()
 
         policy: SurfacePolicyCurvatureInformed = hydra.utils.instantiate(
             self.policy_cfg_fragment
@@ -1038,14 +1052,14 @@ class AdvancedPolicyTest(unittest.TestCase):
 
         # The target displacement of the agent from the object; used to determine
         # the validity of the final agent location
-        surface_displacement = gsg_args["desired_object_distance"] * 1.5
+        surface_displacement = policy.desired_object_distance * DISPLACEMENT_SCALING
 
         ctx = RuntimeContext(rng=np.random.RandomState())
 
         # === First, easy example ===
         (
             motor_goal_location,
-            motor_goal_direction,
+            motor_goal_surface_normal,
             target_loc,
             agent_direction,
         ) = self.core_evaluate_compute_goal_for_target_loc(
@@ -1056,12 +1070,12 @@ class AdvancedPolicyTest(unittest.TestCase):
             target_location_on_object=(0.2, 0.2, 0.2),
         )
 
-        assert np.all(
-            np.isclose(motor_goal_location, [0.1, 1.6 + surface_displacement, 0.2])
-        ), "Goal location is not as expected"
+        assert np.all(np.isclose(motor_goal_location, [0.1, 1.6, 0.2])), (
+            "Goal location is not as expected"
+        )
 
-        # Pointing down
-        assert np.all(np.isclose(motor_goal_direction, [0, -1.0, 0])), (
+        # Surface normal pointing up
+        assert np.all(np.isclose(motor_goal_surface_normal, [0, 1.0, 0])), (
             "Goal pose is not as expected"
         )
 
@@ -1078,7 +1092,7 @@ class AdvancedPolicyTest(unittest.TestCase):
 
         (
             motor_goal_location_2,
-            motor_goal_direction_2,
+            motor_goal_surface_normal_2,
             target_loc_2,
             agent_direction_2,
         ) = self.core_evaluate_compute_goal_for_target_loc(
@@ -1090,13 +1104,12 @@ class AdvancedPolicyTest(unittest.TestCase):
             target_location_on_object=(0.1, 0.2, 0.1),
         )
 
-        # Surface displacement is negative, because object is flipped in x-axis
-        assert np.all(
-            np.isclose(motor_goal_location_2, [0, 1.4 - surface_displacement, 0.1])
-        ), "Goal location is not as expected"
+        assert np.all(np.isclose(motor_goal_location_2, [0, 1.4, 0.1])), (
+            "Goal location is not as expected"
+        )
 
-        # Pointing up, because object is flipped in y-axis
-        assert np.all(np.isclose(motor_goal_direction_2, [0, 1.0, 0])), (
+        # Surface normal pointing down, because object is flipped in x-axis
+        assert np.all(np.isclose(motor_goal_surface_normal_2, [0, -1.0, 0])), (
             "Goal pose is not as expected"
         )
 
@@ -1105,7 +1118,7 @@ class AdvancedPolicyTest(unittest.TestCase):
             "Target location is not as expected"
         )
 
-        # Pointing up, because object is flipped in y-axis
+        # Pointing up, because object is flipped in x-axis
         assert np.all(np.isclose(agent_direction_2, [0, 1.0, 0])), (
             "Agent pose is not as expected"
         )
@@ -1114,7 +1127,7 @@ class AdvancedPolicyTest(unittest.TestCase):
 
         (
             motor_goal_location_3,
-            motor_goal_direction_3,
+            motor_goal_surface_normal_3,
             target_loc_3,
             agent_direction_3,
         ) = self.core_evaluate_compute_goal_for_target_loc(
@@ -1127,11 +1140,11 @@ class AdvancedPolicyTest(unittest.TestCase):
 
         # Below results manually verified
         assert np.all(
-            np.isclose(motor_goal_location_3, [0.18586463, 1.58288073, -0.04139085])
+            np.isclose(motor_goal_location_3, [0.14964946, 1.58641076, -0.05046003])
         ), "Goal location is not as expected"
 
         assert np.all(
-            np.isclose(motor_goal_direction_3, [-0.965738, 0.09413407, -0.24184476])
+            np.isclose(motor_goal_surface_normal_3, [0.965738, -0.09413407, 0.24184476])
         ), "Goal pose is not as expected"
 
         assert np.all(
@@ -1153,8 +1166,8 @@ JUMP_OBJECT_POSITION = (0.0, 1.5, -0.35)
 JUMP_SEMANTIC_ID = SemanticID(1)
 
 
-class JumpToGoalTest(ParametrizedTestCase):
-    """Tests for the JumpToGoal undo check against rendered primitive objects.
+class JumpToObserveGoalTest(ParametrizedTestCase):
+    """Tests for the JumpToObserveGoal undo check against rendered primitive objects.
 
     The percept after the jump is built from simulator observations with the standard
     sensor pipeline, so that `Message.get_on_object()` is observed rather than mocked.
@@ -1179,9 +1192,6 @@ class JumpToGoalTest(ParametrizedTestCase):
             sensor_module_id=JUMP_SENSOR_ID,
             features=["on_object", "object_coverage", "pose_vectors"],
         )
-        self.missing_to_max_depth = MissingToMaxDepth(
-            agent_id=JUMP_AGENT_ID, max_depth=1.0
-        )
         self.depth_to_3d = DepthTo3DLocations(
             agent_id=JUMP_AGENT_ID,
             sensor_ids=[JUMP_SENSOR_ID],
@@ -1202,7 +1212,6 @@ class JumpToGoalTest(ParametrizedTestCase):
         Returns:
             The percept produced by the camera sensor module.
         """
-        observations = self.missing_to_max_depth.call(observations)
         observations = self.depth_to_3d.call(observations, state=sim.states)
         return self.sensor_module.step(
             Mock(rng=np.random.default_rng(0)),
@@ -1245,15 +1254,13 @@ class JumpToGoalTest(ParametrizedTestCase):
 
         self.assertFalse(post_jump_percept.get_on_object())
 
-        policy = JumpToGoal(JUMP_AGENT_ID, JUMP_SENSOR_ID)
+        policy = JumpToObserveGoal(
+            JUMP_AGENT_ID, JUMP_SENSOR_ID, desired_object_distance=0.03
+        )
         goal = Mock(
             location=np.array(JUMP_OBJECT_POSITION),
             morphological_features={
-                "pose_vectors": GazeDirection(
-                    np.array(
-                        [[1, 0, 0], [np.nan, np.nan, np.nan], [np.nan, np.nan, np.nan]]
-                    )
-                )
+                "pose_vectors": SurfaceNormal(np.array([1.0, 0.0, 0.0]))
             },
         )
         jump_result = policy(

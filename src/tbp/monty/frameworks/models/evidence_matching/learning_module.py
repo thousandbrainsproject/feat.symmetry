@@ -227,12 +227,6 @@ class EvidenceGraphLM(GraphLM):
             whose evidence has decayed toward nothing from being reported.
 
     Model Attributes:
-        graph_delta_thresholds: Thresholds used to compare nodes in the graphs being
-            learned, and thereby whether to include a new point or not. By default,
-            we only consider the distance between points, using a threshold
-            of 0.001 (determined in remove_close_points). Can also specify
-            thresholds based on e.g. surface normal angle difference, or principal
-            curvature magnitude difference.
         max_graph_size: Maximum size of a graph in meters. Any observations that fall
             out of this range will be discarded/used for building a new model. This
             constrains the size of models that an LM can learn and enforces learning
@@ -288,7 +282,6 @@ class EvidenceGraphLM(GraphLM):
         required_symmetry_evidence=5,
         output_max_model_distance=0.01,
         output_min_evidence=0.0,
-        graph_delta_thresholds=None,
         max_graph_size=0.3,  # 30cm
         max_nodes_per_graph=2000,
         num_model_voxels_per_dim=50,  # -> voxel size = 6mm3 (0.006)
@@ -312,7 +305,6 @@ class EvidenceGraphLM(GraphLM):
         )
         # --- LM components ---
         self.graph_memory = EvidenceGraphMemory(
-            graph_delta_thresholds=graph_delta_thresholds,
             max_nodes_per_graph=max_nodes_per_graph,
             max_graph_size=max_graph_size,
             num_model_voxels_per_dim=num_model_voxels_per_dim,
@@ -393,7 +385,7 @@ class EvidenceGraphLM(GraphLM):
         self.current_mlh = {
             "graph_id": "no_observations_yet",
             "mlh_id": None,
-            "location": [0, 0, 0],
+            "location": np.zeros(3, dtype=np.float64),
             "rotation": Rotation.from_euler("xyz", [0, 0, 0]),
             "scale": 1,
             "evidence": 0,
@@ -716,7 +708,7 @@ class EvidenceGraphLM(GraphLM):
             }
         return vote
 
-    def get_output(self) -> Message | None:
+    def get_output(self) -> Message:
         """Return the most likely hypothesis in same format as LM input.
 
         The input to an LM at the moment is a dict of features at a location. The
@@ -1378,11 +1370,11 @@ class EvidenceGraphLM(GraphLM):
             The pose as an OrientationMatrix.
         """
         if pose is None:
-            return OrientationMatrix(np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]]))
+            return OrientationMatrix(np.identity(3))
 
         return OrientationMatrix(pose.as_matrix().T)
 
-    def _mlh_on_model(self, mlh) -> bool:
+    def _mlh_on_model(self, mlh: dict[str, Any]) -> bool:
         """Whether the MLH location lies near the stored points of its object.
 
         Args:
@@ -1390,23 +1382,23 @@ class EvidenceGraphLM(GraphLM):
                 in the object's reference frame.
 
         Returns:
-            True if the location is within output_max_model_distance of the
-            nearest stored point in any of the object's input channels; False
-            when the object is unknown or the hypothesis has no location.
+            Whether the MLH's location lies near the stored points of its object.
+            In the case of unknown objects (i.e., the MLH's graph_id is not in
+            memory) or when the MLH has no location, False is returned.
         """
+        graph_id: str
+        location: npt.NDArray[np.float64] | None
         graph_id, location = mlh["graph_id"], mlh["location"]
         if location is None or graph_id not in self.get_all_known_object_ids():
             return False
-        query = np.asarray(location, dtype=float).reshape(1, 3)
+        query = location.reshape(1, 3)
         distances = [
-            float(
-                self.graph_memory.get_graph(graph_id, channel).find_nearest_neighbors(
-                    query, num_neighbors=1, return_distance=True
-                )[0]
-            )
+            self.graph_memory.get_graph(graph_id, channel).find_nearest_neighbors(
+                query, num_neighbors=1, return_distance=True
+            )[0]
             for channel in self.get_input_channels_in_graph(graph_id)
         ]
-        return min(distances) <= self.output_max_model_distance
+        return bool(min(distances) <= self.output_max_model_distance)
 
     def _object_id_to_features(self, object_id):
         """Convert an object ID to a stable categorical feature.
