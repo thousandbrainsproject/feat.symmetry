@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
+from tbp.monty.frameworks.utils.spatial_arithmetics import closest_orientation
 from tbp.monty.geometry import OrientationMatrix, Rotation
 
 if TYPE_CHECKING:
@@ -40,27 +41,9 @@ if TYPE_CHECKING:
         EvidenceGraphLM,
     )
 
-__all__ = ["ChildOrientationGate", "closest_orientation"]
+__all__ = ["ChildOrientationGate"]
 
 Reference = Literal["label", "parent_mlh"]
-
-
-def closest_orientation(
-    candidates: npt.NDArray[np.float64], reference: npt.NDArray[np.float64]
-) -> int:
-    """Return the index of the candidate rotation closest to a reference.
-
-    Args:
-        candidates: Rotation matrices, shape (N, 3, 3).
-        reference: Rotation matrix, shape (3, 3).
-
-    Returns:
-        Index of the candidate with the smallest rotation angle to `reference`.
-    """
-    # trace(R_ref^T R_h) = 1 + 2 cos(angle), so the largest trace is the
-    # smallest angle.
-    traces = np.einsum("ij,nij->n", reference, candidates)
-    return int(np.argmax(traces))
 
 
 class ChildOrientationGate:

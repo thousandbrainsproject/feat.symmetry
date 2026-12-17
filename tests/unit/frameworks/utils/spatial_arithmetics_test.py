@@ -20,11 +20,13 @@ from scipy.spatial.transform import Rotation
 
 from tbp.monty.frameworks.utils.spatial_arithmetics import (
     TangentFrame,
+    closest_orientation,
     get_angle_between,
     normalize,
     project_onto_tangent_plane,
 )
 from tbp.monty.math import DEFAULT_TOLERANCE
+from tests.strategies.geometry import rotation_matrices
 
 
 @st.composite
@@ -269,3 +271,29 @@ class GetAngleBetweenTest(unittest.TestCase):
             atol=DEFAULT_TOLERANCE,
             rtol=0,
         )
+
+
+class ClosestOrientationTest(unittest.TestCase):
+    def test_the_candidate_with_the_smallest_angle_is_chosen(self) -> None:
+        candidates = Rotation.from_euler(
+            "z", [[90], [25], [-40], [170]], degrees=True
+        ).as_matrix()
+
+        self.assertEqual(closest_orientation(candidates, np.eye(3)), 1)
+
+    @given(candidates=rotation_matrices(), references=rotation_matrices())
+    def test_each_reference_gets_the_candidate_at_the_smallest_angle(
+        self,
+        candidates: npt.NDArray[np.float64],
+        references: npt.NDArray[np.float64],
+    ) -> None:
+        candidates, references = candidates[:20], references[:20]
+
+        chosen = closest_orientation(candidates, references)
+
+        self.assertEqual(chosen.shape, (len(references),))
+        for index, reference in zip(chosen, references, strict=True):
+            angles = (
+                Rotation.from_matrix(candidates) * Rotation.from_matrix(reference).inv()
+            ).magnitude()
+            self.assertAlmostEqual(angles[index], angles.min(), places=6)

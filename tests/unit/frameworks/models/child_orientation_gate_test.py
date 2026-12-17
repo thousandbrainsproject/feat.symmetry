@@ -19,10 +19,7 @@ from hypothesis.extra.numpy import arrays
 
 from tbp.monty.cmp import Message
 from tbp.monty.experiment.primary_target import PrimaryTarget
-from tbp.monty.frameworks.models.child_orientation_gate import (
-    ChildOrientationGate,
-    closest_orientation,
-)
+from tbp.monty.frameworks.models.child_orientation_gate import ChildOrientationGate
 from tbp.monty.frameworks.utils.spatial_arithmetics import (
     apply_rf_transform_to_points,
 )
@@ -123,34 +120,6 @@ def stored_by_parent(
         object_rotation=Rotation.from_euler("xyz", euler_rotation, degrees=True),
     )
     return stored["pose_vectors"].reshape(3, 3)
-
-
-class ClosestOrientationTest(unittest.TestCase):
-    @given(reference=rotations(), others=st.lists(rotations(), max_size=5))
-    def test_a_candidate_equal_to_the_reference_is_chosen(
-        self, reference: Rotation, others: list[Rotation]
-    ) -> None:
-        candidates = np.array([r.as_matrix() for r in others] + [reference.as_matrix()])
-
-        chosen = closest_orientation(candidates, reference.as_matrix())
-
-        np.testing.assert_allclose(
-            candidates[chosen],
-            reference.as_matrix(),
-            rtol=0,
-            atol=DEFAULT_TOLERANCE,
-            err_msg="Should choose the candidate equal to the reference.",
-        )
-
-    def test_the_candidate_with_the_smallest_angle_is_chosen(self) -> None:
-        candidates = np.array(
-            [
-                Rotation.from_euler("z", angle, degrees=True).as_matrix()
-                for angle in (90, 25, -40, 170)
-            ]
-        )
-
-        self.assertEqual(closest_orientation(candidates, np.eye(3)), 1)
 
 
 class ChildOrientationGateTest(unittest.TestCase):
