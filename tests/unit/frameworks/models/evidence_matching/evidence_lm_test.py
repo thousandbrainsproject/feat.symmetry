@@ -856,6 +856,7 @@ class GetOutputTest(unittest.TestCase):
         get_current_mlh_mock.return_value = {
             "graph_id": "mug",
             "rotation": Rotation.identity(),
+            "evidence": 1.0,
         }
         mlh_on_model_mock.return_value = True
         lm = EvidenceGraphLM(
@@ -891,6 +892,7 @@ class GetOutputTest(unittest.TestCase):
         get_current_mlh_mock.return_value = {
             "graph_id": "mug",
             "rotation": Rotation.identity(),
+            "evidence": 1.0,
         }
         mlh_on_model_mock.return_value = gating_case.mlh_on_model
         lm = EvidenceGraphLM(

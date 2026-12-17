@@ -149,9 +149,6 @@ class MontyBaseSameStepLMOutputsTest(unittest.TestCase):
             sm_to_lm_matrix=[[0], [0]],
             lm_to_lm_matrix=[[], [0]] if lm_to_lm_matrix is None else lm_to_lm_matrix,
             lm_to_lm_vote_matrix=None,
-            min_eval_steps=10,
-            min_train_steps=10,
-            num_exploratory_steps=10,
             same_step_lm_outputs=same_step_lm_outputs,
         )
         self.sm_output = MagicMock(name="sm_output")

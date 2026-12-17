@@ -566,11 +566,13 @@ class JumpToObserveGoalTest(ParametrizedTestCase):
         goal = Mock(
             location=np.zeros(3),
             morphological_features={
-                "pose_vectors": DEFAULT_GAZE_DIRECTION,
+                "pose_vectors": DEFAULT_SURFACE_NORMAL,
             },
         )
 
-        policy = JumpToGoal(self.agent_id, SensorID("view_finder"))
+        policy = JumpToObserveGoal(
+            self.agent_id, SensorID("view_finder"), desired_object_distance=0.03
+        )
         result = policy(
             ctx=Mock(),
             observations=Mock(),
@@ -586,11 +588,13 @@ class JumpToObserveGoalTest(ParametrizedTestCase):
         goal = Mock(
             location=np.zeros(3),
             morphological_features={
-                "pose_vectors": DEFAULT_GAZE_DIRECTION,
+                "pose_vectors": DEFAULT_SURFACE_NORMAL,
             },
         )
 
-        policy = JumpToGoal(self.agent_id, SensorID("view_finder"))
+        policy = JumpToObserveGoal(
+            self.agent_id, SensorID("view_finder"), desired_object_distance=0.03
+        )
         policy(
             ctx=Mock(),
             observations=Mock(),
@@ -621,6 +625,8 @@ class InformedPolicyGoalDrivenActionsTest(unittest.TestCase):
             action_sampler=Mock(),
             agent_id=self.agent_id,
         )
+        # `InformedPolicy._jump` reads this, but only `SurfacePolicy` defines it.
+        self.policy.desired_object_distance = 0.03  # type: ignore[attr-defined]
         self.motor_system_state = MotorSystemState(
             {
                 self.agent_id: AgentState(
@@ -637,7 +643,7 @@ class InformedPolicyGoalDrivenActionsTest(unittest.TestCase):
         self.goal = Mock(
             location=np.zeros(3),
             morphological_features={
-                "pose_vectors": DEFAULT_GAZE_DIRECTION,
+                "pose_vectors": DEFAULT_SURFACE_NORMAL,
             },
         )
 

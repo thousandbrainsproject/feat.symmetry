@@ -19,6 +19,7 @@ from tbp.monty.frameworks.models.evidence_matching.hypotheses_updater import (
     DefaultHypothesesUpdater,
 )
 from tbp.monty.geometry import OrientationMatrix, SurfacePoseVectors
+from tests.matchers import ArrayEqual
 from tests.strategies import sentinels
 from tests.strategies.geometry import orientation_matrix, surface_pose_vectors
 
@@ -145,7 +146,7 @@ class DefaultHypothesesUpdaterGetAllInformedPosesTest(TestCase):
 
         possible_sensed_directions_mock.assert_not_called()
         align_multiple_orthonormal_vectors_mock.assert_called_once_with(
-            ANY, sensed_directions, as_scipy=False
+            ANY, ArrayEqual(sensed_directions.value), as_scipy=False
         )
 
     def test_raises_type_error_for_unsupported_pose_vector_type(self) -> None:
