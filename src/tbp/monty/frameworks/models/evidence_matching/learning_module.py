@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -42,7 +42,10 @@ from tbp.monty.frameworks.utils.graph_matching_utils import (
     add_pose_features_to_tolerances,
     get_scaled_evidences,
 )
-from tbp.monty.frameworks.utils.spatial_arithmetics import closest_orientation
+from tbp.monty.frameworks.utils.spatial_arithmetics import (
+    apply_rf_transform_to_points,
+    closest_orientation,
+)
 from tbp.monty.geometry import OrientationMatrix, Rotation
 from tbp.monty.runtime import is_location_only_step
 
@@ -246,6 +249,12 @@ class EvidenceGraphLM(GraphLM):
             within this percentage of its highest evidence. The receiving LM chooses
             among them: for each of its hypotheses when matching, and with the detected
             rotation when learning. If None, only the most likely orientation is sent.
+        stored_orientation_choice: When learning, whether to choose the orientation
+            closest to identity among those a child offered "after_rf_transform" or
+            "before_rf_transform", i.e. in this LM's reference frame or in the body's.
+            "before_rf_transform" is a negative control: the stored orientation of a
+            symmetric child then changes with the rotation this object is learned at.
+            Doesn't affect matching.
 
     Debugging Attributes:
         use_multithreading: Whether to calculate evidence updates for different
@@ -287,6 +296,9 @@ class EvidenceGraphLM(GraphLM):
         hypotheses_updater_class: type[HypothesesUpdater] = DefaultHypothesesUpdater,
         hypotheses_updater_args: dict | None = None,
         output_pool_percent: float | None = None,
+        stored_orientation_choice: Literal[
+            "after_rf_transform", "before_rf_transform"
+        ] = "after_rf_transform",
         *args,
         **kwargs,
     ) -> None:
@@ -323,6 +335,15 @@ class EvidenceGraphLM(GraphLM):
         self.max_graph_size = max_graph_size
         # --- Output Params ---
         self.output_pool_percent = output_pool_percent
+        # --- Learning Params ---
+        if stored_orientation_choice not in {
+            "after_rf_transform",
+            "before_rf_transform",
+        }:
+            raise ValueError(
+                f"Unknown stored_orientation_choice {stored_orientation_choice!r}"
+            )
+        self.stored_orientation_choice = stored_orientation_choice
         # --- Debugging Params ---
         self.use_multithreading = use_multithreading
 
@@ -470,27 +491,53 @@ class EvidenceGraphLM(GraphLM):
     def _features_to_store(self) -> dict[str, dict[str, npt.NDArray]]:
         """Return the buffered features, with one orientation chosen per step.
 
-        Where a child offered several orientations, the one that is closest to
-        identity in this LM's model is stored. The model stores X P^T for a child
-        orientation X and the detected rotation P, whose angle to identity is the angle
-        between X and P. So the choice can be made here, before
-        `apply_rf_transform_to_points` rotates all features into the model. A new
-        object is stored unrotated, so there P is identity.
+        Where a child offered several orientations, the one closest to identity is
+        stored. By default they are compared after `apply_rf_transform_to_points`, as
+        they would be stored in this LM's model.
+
+        The features are returned in the body's reference frame, because updating the
+        memory transforms them into the model.
 
         Returns:
             Features by input channel.
         """
         features = super()._features_to_store()
-        is_rotated = (
-            self.detected_object in self.graph_memory.get_memory_ids()
-            and self.detected_rotation_r is not None
-        )
-        reference = self.detected_rotation_r.as_matrix() if is_rotated else np.eye(3)
         for channel, by_row in self.buffer.get_pose_candidates_on_object().items():
             for row, candidates in by_row.items():
-                chosen = candidates[closest_orientation(candidates, reference)]
-                features[channel]["pose_vectors"][row] = chosen.flatten()
+                if self.stored_orientation_choice == "after_rf_transform":
+                    compared = self._transform_into_model(candidates)
+                else:
+                    compared = candidates
+                chosen = closest_orientation(compared, np.eye(3))
+                features[channel]["pose_vectors"][row] = candidates[chosen].flatten()
         return features
+
+    def _transform_into_model(
+        self, orientations: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """Transform sensed orientations the way updating the memory does.
+
+        Args:
+            orientations: Orientations in the body's reference frame, shape (N, 3, 3).
+
+        Returns:
+            The orientations in the detected object's model, shape (N, 3, 3). They are
+            unchanged for a new object, which is stored untransformed.
+        """
+        if (
+            self.detected_object not in self.graph_memory.get_memory_ids()
+            or self.detected_rotation_r is None
+        ):
+            return orientations
+        # Only the orientations matter here, so the locations are all zero.
+        _, features = apply_rf_transform_to_points(
+            locations=np.zeros((len(orientations), 3)),
+            features={"pose_vectors": orientations.reshape(-1, 9)},
+            location_rel_model=np.zeros(3),
+            object_location_rel_body=np.zeros(3),
+            object_rotation=self.detected_rotation_r.inv(),
+        )
+        return features["pose_vectors"].reshape(-1, 3, 3)
 
     def receive_votes(self, vote_data):
         """Get evidence count votes and use to update own evidence counts.

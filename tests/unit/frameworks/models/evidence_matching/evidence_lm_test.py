@@ -1229,6 +1229,45 @@ class SeveralMessagesFromAChildTest(BaseGraphTest):
                 err_msg=f"Parent rotated by {angle} degrees.",
             )
 
+    def test_choosing_before_the_transform_stores_the_parent_rotation(self) -> None:
+        # The same function chooses in both cases. Only choosing after
+        # apply_rf_transform_to_points gives the same stored orientation whatever
+        # rotation the parent is learned at.
+        fits_at = Rotation.from_euler(
+            "z", [[180], [90], [0], [270]], degrees=True
+        ).as_matrix()
+        unrotated = Rotation.from_euler("z", [0], degrees=True)
+
+        for angle in (90, 180, 270):
+            parent_rotation = Rotation.from_euler("z", [angle], degrees=True)
+            for choice, expected in (
+                ("after_rf_transform", np.eye(3)),
+                ("before_rf_transform", parent_rotation.as_matrix()),
+            ):
+                with self.subTest(angle=angle, choice=choice):
+                    self.setUp()
+                    self.lm.stored_orientation_choice = choice
+                    # The child is silent in the first episode, so that everything
+                    # stored for it comes from the rotated one.
+                    self.learn(np.empty((0, 3, 3)), unrotated)
+                    self.learn(fits_at, parent_rotation)
+
+                    stored = self.stored_orientations()
+                    np.testing.assert_allclose(
+                        stored,
+                        np.broadcast_to(expected, stored.shape),
+                        atol=DEFAULT_TOLERANCE,
+                    )
+
+    def test_unknown_stored_orientation_choice_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            EvidenceGraphLM(
+                max_match_distance=0.01,
+                tolerances={},
+                feature_weights={},
+                stored_orientation_choice="sometimes",  # type: ignore[arg-type]
+            )
+
     def test_without_alternatives_the_orientation_is_stored_as_sent(self) -> None:
         orientation = Rotation.from_euler("z", [[180]], degrees=True).as_matrix()
 
