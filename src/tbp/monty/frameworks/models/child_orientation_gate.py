@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = ["ChildOrientationGate"]
 
-Reference = Literal["label", "parent_mlh"]
+Reference = Literal["label", "parent_mlh", "body"]
 
 
 class ChildOrientationGate:
@@ -53,7 +53,9 @@ class ChildOrientationGate:
         reference: Where the parent's orientation comes from. "label" uses the
             ground-truth rotation of the primary target, as given to a supervised
             parent LM. "parent_mlh" uses the parent's own most likely hypothesis
-            from the end of the previous step.
+            from the end of the previous step. "body" ignores the parent and passes
+            the orientation closest to identity in the body's reference frame. It is a
+            negative control: that orientation doesn't move with the parent.
         pool_percent: A child hypothesis is a candidate when its evidence is within
             this percentage of the child's highest evidence.
     """
@@ -64,15 +66,15 @@ class ChildOrientationGate:
         """Initialize the gate.
 
         Args:
-            reference: Where the parent's orientation comes from, "label" or
-                "parent_mlh".
+            reference: Where the parent's orientation comes from, "label",
+                "parent_mlh" or "body".
             pool_percent: Evidence window, in percent of the child's highest
                 evidence, that makes a child hypothesis a candidate.
 
         Raises:
-            ValueError: If `reference` is not "label" or "parent_mlh".
+            ValueError: If `reference` is not "label", "parent_mlh" or "body".
         """
-        if reference not in {"label", "parent_mlh"}:
+        if reference not in {"label", "parent_mlh", "body"}:
             raise ValueError(f"Unknown reference {reference!r}")
         self.reference = reference
         self.pool_percent = pool_percent
@@ -128,6 +130,9 @@ class ChildOrientationGate:
         Returns:
             Rotation matrix of shape (3, 3).
         """
+        if self.reference == "body":
+            return np.eye(3)
+
         if self.reference == "label":
             if (
                 primary_target is None

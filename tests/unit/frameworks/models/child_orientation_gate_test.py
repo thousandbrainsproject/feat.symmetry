@@ -226,6 +226,25 @@ class ChildOrientationGateTest(unittest.TestCase):
             gated.morphological_features["pose_vectors"].value, np.eye(3)
         )
 
+    def test_body_reference_ignores_the_parent(self) -> None:
+        parent_pose = Rotation.from_euler("z", 90, degrees=True)
+        near_identity = Rotation.from_euler("z", 10, degrees=True).as_matrix()
+        candidates = np.array([parent_pose.as_matrix(), near_identity])
+        gate = ChildOrientationGate(reference="body")
+
+        gated = gate.apply(
+            child_message(candidates[0]),
+            child_lm=FakeChildLM(candidates),  # type: ignore[arg-type]
+            parent_lm=FakeParentLM(  # type: ignore[arg-type]
+                mlh_rotation=parent_pose, known_objects=(PARENT_OBJECT,)
+            ),
+            primary_target=target(np.array([0.0, 0.0, -90.0])),
+        )
+
+        np.testing.assert_array_equal(
+            gated.morphological_features["pose_vectors"].value, near_identity
+        )
+
     def test_the_child_message_is_not_modified(self) -> None:
         sent = Rotation.from_euler("z", 90, degrees=True).as_matrix()
         message = child_message(sent)
