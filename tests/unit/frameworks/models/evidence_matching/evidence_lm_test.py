@@ -24,6 +24,7 @@ from omegaconf import OmegaConf
 from tbp.monty.cmp import Message
 from tbp.monty.context import RuntimeContext
 from tbp.monty.frameworks.experiments.mode import ExperimentMode
+from tbp.monty.frameworks.models.evidence_matching.hypotheses import Hypotheses
 from tbp.monty.frameworks.models.evidence_matching.learning_module import (
     EvidenceGraphLM,
 )
@@ -374,6 +375,58 @@ class EvidenceLMTest(BaseGraphTest):
             [],
             "Should send no alternatives to a message that is withheld.",
         )
+
+    def lm_with_hypotheses(self, evidence: list[float], angles: list[float]):
+        """LM whose only object has hypotheses turned by `angles` degrees about z.
+
+        Returns:
+            The learning module.
+        """
+        graph_lm = self.get_elm_with_fake_object(self.fake_obs_learn)
+        graph_lm._hypotheses["new_object0"] = Hypotheses(
+            evidence=np.array(evidence),
+            locations=np.zeros((len(evidence), 3)),
+            poses=Rotation.from_euler(
+                "z", [[angle] for angle in angles], degrees=True
+            ).as_matrix(),
+            possible=np.ones(len(evidence), dtype=bool),
+        )
+        return graph_lm
+
+    def test_mlh_is_the_hypothesis_with_the_most_evidence_by_default(self):
+        graph_lm = self.lm_with_hypotheses([10.0, 9.5, 8.0], [90, 5, 0])
+
+        mlh = graph_lm._calculate_most_likely_hypothesis()
+
+        self.assertEqual(mlh["mlh_id"], 0)
+        self.assertEqual(mlh["evidence"], 10.0)
+
+    def test_mlh_is_closest_to_identity_among_the_hypotheses_near_the_top(self):
+        # The third hypothesis is at identity, but its evidence is too low.
+        graph_lm = self.lm_with_hypotheses([10.0, 9.5, 8.0, 9.2], [90, 5, 0, 40])
+        graph_lm.mlh_identity_pool_percent = 10
+
+        mlh = graph_lm._calculate_most_likely_hypothesis()
+
+        self.assertEqual(mlh["mlh_id"], 1)
+        np.testing.assert_allclose(
+            mlh["rotation"].as_matrix(),
+            Rotation.from_euler("z", 5, degrees=True).as_matrix(),
+            atol=DEFAULT_TOLERANCE,
+        )
+        self.assertEqual(
+            mlh["evidence"],
+            10.0,
+            "Should keep the object's highest evidence, which thresholds depend on.",
+        )
+
+    def test_identity_preference_does_not_change_the_mlh_of_a_named_object(self):
+        graph_lm = self.lm_with_hypotheses([10.0, 9.5, 8.0], [90, 5, 0])
+        graph_lm.mlh_identity_pool_percent = 10
+
+        top, second = graph_lm.get_top_two_pose_hypotheses_for_graph_id("new_object0")
+
+        self.assertEqual((top["mlh_id"], second["mlh_id"]), (0, 1))
 
     def test_location_only_step_displaces_hypotheses_elm(self):
         """A location-only step displaces hypotheses without updating evidence.

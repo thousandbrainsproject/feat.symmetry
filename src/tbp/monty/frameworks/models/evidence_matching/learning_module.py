@@ -249,6 +249,12 @@ class EvidenceGraphLM(GraphLM):
             within this percentage of its highest evidence. The receiving LM chooses
             among them: for each of its hypotheses when matching, and with the detected
             rotation when learning. If None, only the most likely orientation is sent.
+        mlh_identity_pool_percent: If given, the most likely hypothesis is the one
+            closest to identity in the body's reference frame, among the hypotheses of
+            the most likely object whose evidence is within this percentage of its
+            highest evidence. An LM that can't tell several poses of a symmetric object
+            apart then reports a consistent one. If None, it is the hypothesis with the
+            highest evidence.
         stored_orientation_choice: When learning, whether to choose the orientation
             closest to identity among those a child offered "after_rf_transform" or
             "before_rf_transform", i.e. in this LM's reference frame or in the body's.
@@ -296,6 +302,7 @@ class EvidenceGraphLM(GraphLM):
         hypotheses_updater_class: type[HypothesesUpdater] = DefaultHypothesesUpdater,
         hypotheses_updater_args: dict | None = None,
         output_pool_percent: float | None = None,
+        mlh_identity_pool_percent: float | None = None,
         stored_orientation_choice: Literal[
             "after_rf_transform", "before_rf_transform"
         ] = "after_rf_transform",
@@ -335,6 +342,7 @@ class EvidenceGraphLM(GraphLM):
         self.max_graph_size = max_graph_size
         # --- Output Params ---
         self.output_pool_percent = output_pool_percent
+        self.mlh_identity_pool_percent = mlh_identity_pool_percent
         # --- Learning Params ---
         if stored_orientation_choice not in {
             "after_rf_transform",
@@ -729,7 +737,7 @@ class EvidenceGraphLM(GraphLM):
         graph_id, mlh_id = self.current_mlh["graph_id"], self.current_mlh["mlh_id"]
         poses = np.asarray(self._hypotheses[graph_id].poses)
         alternatives = []
-        for hypothesis_id in self._output_pool(graph_id, self.output_pool_percent):
+        for hypothesis_id in self._evidence_pool(graph_id, self.output_pool_percent):
             if hypothesis_id == mlh_id:
                 continue
             message = copy.copy(output)
@@ -740,7 +748,9 @@ class EvidenceGraphLM(GraphLM):
             alternatives.append(message)
         return alternatives
 
-    def _output_pool(self, graph_id: str, pool_percent: float) -> npt.NDArray[np.int64]:
+    def _evidence_pool(
+        self, graph_id: str, pool_percent: float
+    ) -> npt.NDArray[np.int64]:
         """Return the ids of an object's hypotheses near its highest evidence.
 
         Args:
@@ -773,7 +783,7 @@ class EvidenceGraphLM(GraphLM):
         graph_id = mlh["graph_id"]
         if mlh["mlh_id"] is None or graph_id not in self._hypotheses:
             return np.empty((0, 3, 3))
-        in_pool = self._output_pool(graph_id, pool_percent)
+        in_pool = self._evidence_pool(graph_id, pool_percent)
         return np.asarray(self._hypotheses[graph_id].poses)[in_pool]
 
     # ------------------ Getters & Setters ---------------------
@@ -1503,6 +1513,10 @@ class EvidenceGraphLM(GraphLM):
     def _calculate_most_likely_hypothesis(self, graph_id=None):
         """Return pose with highest evidence count.
 
+        With `mlh_identity_pool_percent`, the most likely hypothesis over all objects
+        is the one closest to identity among those near the highest evidence. The
+        most likely hypothesis of a named object is not affected.
+
         Args:
             graph_id: If provided, find mlh pose for this object. If graph_id is None
                 look through all objects and finds most likely one.
@@ -1525,6 +1539,8 @@ class EvidenceGraphLM(GraphLM):
                     if evidence > highest_evidence_so_far:
                         mlh = self._get_mlh_dict_from_id(next_graph_id, mlh_id)
                         highest_evidence_so_far = evidence
+            if mlh and self.mlh_identity_pool_percent is not None:
+                mlh = self._prefer_identity(mlh)
 
         if not mlh:  # No objects in memory
             mlh = self.current_mlh
@@ -1534,6 +1550,27 @@ class EvidenceGraphLM(GraphLM):
             f"with evidence {np.round(mlh['evidence'], 2)}"
         )
         return mlh
+
+    def _prefer_identity(self, mlh: dict[str, Any]) -> dict[str, Any]:
+        """Replace a most likely hypothesis by one that is closer to identity.
+
+        Args:
+            mlh: The hypothesis with the highest evidence.
+
+        Returns:
+            The hypothesis closest to identity among those of the same object within
+            `mlh_identity_pool_percent` of the highest evidence. Its "evidence" stays
+            the object's highest evidence, so that thresholds relative to the most
+            likely hypothesis don't change.
+        """
+        graph_id = mlh["graph_id"]
+        in_pool = self._evidence_pool(graph_id, self.mlh_identity_pool_percent)
+        poses = np.asarray(self._hypotheses[graph_id].poses)[in_pool]
+        chosen = in_pool[closest_orientation(poses, np.eye(3))]
+        return {
+            **self._get_mlh_dict_from_id(graph_id, chosen),
+            "evidence": mlh["evidence"],
+        }
 
     def _get_node_distance_weights(self, distances):
         return (self.max_match_distance - distances) / self.max_match_distance
