@@ -16,17 +16,21 @@ from typing import Literal
 from unittest.mock import MagicMock, call, patch, sentinel
 
 import numpy as np
+import numpy.typing as npt
 from hypothesis import given
 from hypothesis import strategies as st
 from omegaconf import OmegaConf
 
 from tbp.monty.cmp import Message
+from tbp.monty.context import RuntimeContext
 from tbp.monty.frameworks.experiments.mode import ExperimentMode
+from tbp.monty.frameworks.models.evidence_matching.hypotheses import Hypotheses
 from tbp.monty.frameworks.models.evidence_matching.learning_module import (
     EvidenceGraphLM,
 )
 from tbp.monty.frameworks.models.goal_generation import EvidenceGoalGenerator
-from tbp.monty.geometry import Rotation, SurfacePoseVectors
+from tbp.monty.geometry import OrientationMatrix, Rotation, SurfacePoseVectors
+from tbp.monty.math import DEFAULT_TOLERANCE
 from tests import HYDRA_ROOT
 from tests.unit.resources.unit_test_utils import BaseGraphTest
 
@@ -295,6 +299,134 @@ class EvidenceLMTest(BaseGraphTest):
             [0, 0, 0],
             "Should recognize rotation 0, 0, 0.",
         )
+
+    def test_output_candidates_are_the_hypotheses_near_the_top_evidence(self):
+        fake_obs_test = copy.deepcopy(self.fake_obs_learn)
+        graph_lm = self.get_elm_with_fake_object(self.fake_obs_learn)
+        self.assertEqual(
+            graph_lm.get_output_candidates(pool_percent=20).shape,
+            (0, 3, 3),
+            "Should have no candidates before there is a most likely hypothesis.",
+        )
+        graph_lm.mode = ExperimentMode.EVAL
+        graph_lm.reset_stm()
+        graph_lm.fixme_reset_ground_truth(primary_target=self.placeholder_target)
+        for observation in fake_obs_test:
+            graph_lm.add_lm_processing_to_buffer_stats(lm_processed=True)
+            graph_lm.matching_step(self.ctx, [observation])
+
+        hypotheses = graph_lm._hypotheses["new_object0"]
+        evidence = np.asarray(hypotheses.evidence)
+        mlh_pose = graph_lm.current_mlh["rotation"].as_matrix()
+
+        top_only = graph_lm.get_output_candidates(pool_percent=0)
+        self.assertEqual(len(top_only), np.count_nonzero(evidence == evidence.max()))
+        np.testing.assert_allclose(
+            top_only[0], mlh_pose, err_msg="The MLH is always a candidate."
+        )
+        window = abs(evidence.max()) * 0.5
+        self.assertEqual(
+            len(graph_lm.get_output_candidates(pool_percent=50)),
+            np.count_nonzero(evidence >= evidence.max() - window),
+            "Candidates are the hypotheses within pool_percent of the top evidence.",
+        )
+
+    def test_alternative_outputs_are_the_other_candidates_as_messages(self):
+        fake_obs_test = copy.deepcopy(self.fake_obs_learn)
+        graph_lm = self.get_elm_with_fake_object(self.fake_obs_learn)
+        graph_lm.mode = ExperimentMode.EVAL
+        graph_lm.reset_stm()
+        graph_lm.fixme_reset_ground_truth(primary_target=self.placeholder_target)
+        for observation in fake_obs_test:
+            graph_lm.add_lm_processing_to_buffer_stats(lm_processed=True)
+            graph_lm.matching_step(self.ctx, [observation])
+        graph_lm.terminal_state = "match"
+
+        self.assertEqual(
+            graph_lm.get_alternative_outputs(),
+            [],
+            "Should send only the most likely orientation by default.",
+        )
+
+        # 100% of the top evidence, so that there are alternatives to the MLH.
+        graph_lm.output_pool_percent = 100
+        output = graph_lm.get_output()
+        alternatives = graph_lm.get_alternative_outputs()
+        candidates = graph_lm.get_output_candidates(pool_percent=100)
+
+        self.assertGreater(len(alternatives), 0)
+        sent = np.array([m.get_pose_vectors().value for m in [output, *alternatives]])
+        np.testing.assert_allclose(
+            np.sort(sent.reshape(-1, 9), axis=0),
+            np.sort(candidates.reshape(-1, 9), axis=0),
+            atol=DEFAULT_TOLERANCE,
+            err_msg="The output and its alternatives should be all the candidates.",
+        )
+        for message in alternatives:
+            self.assertEqual(message.sender_id, output.sender_id)
+            self.assertTrue(message.pass_message)
+            self.assertEqual(
+                message.non_morphological_features, output.non_morphological_features
+            )
+
+        graph_lm.terminal_state = None
+        self.assertEqual(
+            graph_lm.get_alternative_outputs(),
+            [],
+            "Should send no alternatives to a message that is withheld.",
+        )
+
+    def lm_with_hypotheses(self, evidence: list[float], angles: list[float]):
+        """LM whose only object has hypotheses turned by `angles` degrees about z.
+
+        Returns:
+            The learning module.
+        """
+        graph_lm = self.get_elm_with_fake_object(self.fake_obs_learn)
+        graph_lm._hypotheses["new_object0"] = Hypotheses(
+            evidence=np.array(evidence),
+            locations=np.zeros((len(evidence), 3)),
+            poses=Rotation.from_euler(
+                "z", [[angle] for angle in angles], degrees=True
+            ).as_matrix(),
+            possible=np.ones(len(evidence), dtype=bool),
+        )
+        return graph_lm
+
+    def test_mlh_is_the_hypothesis_with_the_most_evidence_by_default(self):
+        graph_lm = self.lm_with_hypotheses([10.0, 9.5, 8.0], [90, 5, 0])
+
+        mlh = graph_lm._calculate_most_likely_hypothesis()
+
+        self.assertEqual(mlh["mlh_id"], 0)
+        self.assertEqual(mlh["evidence"], 10.0)
+
+    def test_mlh_is_closest_to_identity_among_the_hypotheses_near_the_top(self):
+        # The third hypothesis is at identity, but its evidence is too low.
+        graph_lm = self.lm_with_hypotheses([10.0, 9.5, 8.0, 9.2], [90, 5, 0, 40])
+        graph_lm.mlh_identity_pool_percent = 10
+
+        mlh = graph_lm._calculate_most_likely_hypothesis()
+
+        self.assertEqual(mlh["mlh_id"], 1)
+        np.testing.assert_allclose(
+            mlh["rotation"].as_matrix(),
+            Rotation.from_euler("z", 5, degrees=True).as_matrix(),
+            atol=DEFAULT_TOLERANCE,
+        )
+        self.assertEqual(
+            mlh["evidence"],
+            10.0,
+            "Should keep the object's highest evidence, which thresholds depend on.",
+        )
+
+    def test_identity_preference_does_not_change_the_mlh_of_a_named_object(self):
+        graph_lm = self.lm_with_hypotheses([10.0, 9.5, 8.0], [90, 5, 0])
+        graph_lm.mlh_identity_pool_percent = 10
+
+        top, second = graph_lm.get_top_two_pose_hypotheses_for_graph_id("new_object0")
+
+        self.assertEqual((top["mlh_id"], second["mlh_id"]), (0, 1))
 
     def test_location_only_step_displaces_hypotheses_elm(self):
         """A location-only step displaces hypotheses without updating evidence.
@@ -1012,3 +1144,188 @@ class MlhOnModelTest(unittest.TestCase):
             self.assertEqual(kwargs, {"num_neighbors": 1, "return_distance": True})
 
         self.assertEqual(on_model, mlh_on_model_case.mlh_on_model)
+
+
+class SeveralMessagesFromAChildTest(BaseGraphTest):
+    """A parent LM that gets several orientations from a child in one step."""
+
+    OBJECT = "parent_object"
+    CHILD = "learning_module_0"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ctx = RuntimeContext(rng=np.random.RandomState(42))
+        features = {"hsv": [0.1, 1, 1], "object_id": 1}
+        self.lm = EvidenceGraphLM(
+            max_match_distance=0.01,
+            tolerances={
+                "patch": {"hsv": np.array([0.1, 1, 1])},
+                self.CHILD: {"object_id": features["object_id"]},
+            },
+            feature_weights={},
+            hypotheses_updater_args={},
+        )
+        self.lm.mode = ExperimentMode.TRAIN
+
+    def sensed(self, location: list[float]) -> Message:
+        return Message(
+            location=np.array(location),
+            morphological_features={
+                "pose_vectors": SurfacePoseVectors(np.eye(3)),
+                "pose_fully_defined": True,
+                "on_object": 1,
+            },
+            non_morphological_features={"hsv": np.array([0.5, 1.0, 1.0])},
+            confidence=1,
+            pass_message=True,
+            process_features_in_lm=True,
+            sender_id="patch",
+            sender_type="SM",
+        )
+
+    def from_child(self, orientations: npt.NDArray[np.float64]) -> list[Message]:
+        return [
+            Message(
+                location=None,
+                morphological_features={
+                    "pose_vectors": OrientationMatrix(orientation),
+                    "pose_fully_defined": False,
+                    "on_object": 1,
+                },
+                non_morphological_features={"object_id": 7.0},
+                confidence=1,
+                pass_message=True,
+                process_features_in_lm=True,
+                sender_id=self.CHILD,
+                sender_type="LM",
+            )
+            for orientation in orientations
+        ]
+
+    def learn(
+        self, orientations: npt.NDArray[np.float64], parent_rotation: Rotation
+    ) -> None:
+        """Run a supervised episode of three steps and store it.
+
+        The sensor is at the same three points of the object in every episode. The
+        child offers all `orientations`, except on the second step, when it is silent.
+        """
+        self.lm.reset_stm()
+        for step, location in enumerate([[0, 0, 0], [0.02, 0, 0], [0, 0.03, 0]]):
+            in_body = parent_rotation.apply(np.array(location, dtype=float))
+            percepts = [self.sensed(in_body)]
+            if step != 1:
+                percepts += self.from_child(orientations)
+            self.lm.exploratory_step(self.ctx, percepts)
+        self.lm.detected_object = self.OBJECT
+        self.lm.detected_rotation_r = parent_rotation.inv()
+        self.lm.buffer.stats["detected_location_rel_body"] = np.zeros(3)
+        self.lm.buffer.stats["detected_location_on_model"] = np.zeros(3)
+        self.lm.update_ltm_from_stm()
+
+    def stored_orientations(self) -> npt.NDArray[np.float64]:
+        graph = self.lm.graph_memory.get_graph(self.OBJECT, self.CHILD)
+        start, end = graph.feature_mapping["pose_vectors"]
+        return np.asarray(graph.x)[:, start:end].reshape(-1, 3, 3)
+
+    def test_only_the_first_message_of_a_child_is_buffered(self) -> None:
+        orientations = Rotation.random(4).as_matrix()
+
+        self.lm.exploratory_step(
+            self.ctx, [self.sensed([0, 0, 0]), *self.from_child(orientations)]
+        )
+
+        self.assertEqual(len(self.lm.buffer), 1)
+        np.testing.assert_allclose(
+            self.lm.buffer.features[self.CHILD]["pose_vectors"],
+            orientations[0].reshape(1, 9),
+        )
+        self.assertEqual(len(self.lm.buffer.get_all_input_percepts()[0]), 2)
+
+    def test_every_message_of_a_child_is_used_for_matching(self) -> None:
+        orientations = Rotation.random(4).as_matrix()
+        sensed = self.sensed([0, 0, 0])
+
+        several = self.lm._select_features_to_use(
+            [sensed, *self.from_child(orientations)]
+        )
+        one = self.lm._select_features_to_use(
+            [sensed, *self.from_child(orientations[:1])]
+        )
+
+        np.testing.assert_array_equal(
+            several[self.CHILD]["pose_candidates"], orientations
+        )
+        np.testing.assert_array_equal(
+            several[self.CHILD]["pose_vectors"].value, orientations[0]
+        )
+        self.assertNotIn("pose_candidates", one[self.CHILD])
+        self.assertNotIn("pose_candidates", several["patch"])
+
+    def test_learning_stores_the_orientation_closest_to_identity_in_the_model(
+        self,
+    ) -> None:
+        # The child fits at four angles, and first sends one that is not the answer.
+        fits_at = Rotation.from_euler(
+            "z", [[180], [90], [0], [270]], degrees=True
+        ).as_matrix()
+
+        # The first episode of an object is stored unrotated, the next is rotated.
+        for angle in (0, 90):
+            self.learn(fits_at, Rotation.from_euler("z", [angle], degrees=True))
+
+            stored = self.stored_orientations()
+            np.testing.assert_allclose(
+                stored,
+                np.tile(np.eye(3), (len(stored), 1, 1)),
+                atol=DEFAULT_TOLERANCE,
+                err_msg=f"Parent rotated by {angle} degrees.",
+            )
+
+    def test_choosing_before_the_transform_stores_the_parent_rotation(self) -> None:
+        # The same function chooses in both cases. Only choosing after
+        # apply_rf_transform_to_points gives the same stored orientation whatever
+        # rotation the parent is learned at.
+        fits_at = Rotation.from_euler(
+            "z", [[180], [90], [0], [270]], degrees=True
+        ).as_matrix()
+        unrotated = Rotation.from_euler("z", [0], degrees=True)
+
+        for angle in (90, 180, 270):
+            parent_rotation = Rotation.from_euler("z", [angle], degrees=True)
+            for choice, expected in (
+                ("after_rf_transform", np.eye(3)),
+                ("before_rf_transform", parent_rotation.as_matrix()),
+            ):
+                with self.subTest(angle=angle, choice=choice):
+                    self.setUp()
+                    self.lm.stored_orientation_choice = choice
+                    # The child is silent in the first episode, so that everything
+                    # stored for it comes from the rotated one.
+                    self.learn(np.empty((0, 3, 3)), unrotated)
+                    self.learn(fits_at, parent_rotation)
+
+                    stored = self.stored_orientations()
+                    np.testing.assert_allclose(
+                        stored,
+                        np.broadcast_to(expected, stored.shape),
+                        atol=DEFAULT_TOLERANCE,
+                    )
+
+    def test_unknown_stored_orientation_choice_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            EvidenceGraphLM(
+                max_match_distance=0.01,
+                tolerances={},
+                feature_weights={},
+                stored_orientation_choice="sometimes",  # type: ignore[arg-type]
+            )
+
+    def test_without_alternatives_the_orientation_is_stored_as_sent(self) -> None:
+        orientation = Rotation.from_euler("z", [[180]], degrees=True).as_matrix()
+
+        self.learn(orientation, Rotation.from_euler("z", [0], degrees=True))
+
+        np.testing.assert_allclose(
+            self.stored_orientations()[0], orientation[0], atol=DEFAULT_TOLERANCE
+        )

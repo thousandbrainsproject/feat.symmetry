@@ -1,0 +1,28 @@
+# @package _global_
+
+# supervised_pre_training_cows_small_compositional (all objects), logging LM0's
+# 016_sphere hypotheses behind every message LM0 sends into
+# <output_dir>/<run_name>/<timestamp>/orientation_logs/lm0_hypotheses/
+# (messages_<object>.csv and hypotheses_<object>_*.npz).
+# Works with run.py and run_parallel.py.
+# LM2 receives LM0's and LM1's output from the same step (same_step_lm_outputs),
+# so each child orientation is stored at the location it was computed at.
+
+defaults:
+  - supervised_pre_training_cows_small_compositional
+
+experiment:
+  config:
+    monty_config:
+      monty_args:
+        same_step_lm_outputs: true
+    logging:
+      run_name: supervised_pre_training_cows_small_compositional_orientation_logs
+    step_hook:
+      _target_: tbp.monty.frameworks.loggers.hypotheses_step_hook.ChildHypothesesStepHook
+      output_dir: ${hydra:runtime.output_dir}/orientation_logs/lm0_hypotheses
+      child_lm_id: 0
+      parent_lm_id: 2
+      graph_ids:
+        - 016_sphere
+      tie_tolerance: 0.01

@@ -10,12 +10,13 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import threading
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -41,6 +42,10 @@ from tbp.monty.frameworks.utils.graph_matching_utils import (
     add_pose_features_to_tolerances,
     get_scaled_evidences,
 )
+from tbp.monty.frameworks.utils.spatial_arithmetics import (
+    apply_rf_transform_to_points,
+    closest_orientation,
+)
 from tbp.monty.geometry import OrientationMatrix, Rotation
 from tbp.monty.runtime import is_location_only_step
 
@@ -51,6 +56,33 @@ class InvalidEvidenceThresholdConfig(ValueError):
     """Raised when the evidence update threshold is invalid."""
 
     pass
+
+
+def split_alternatives(
+    percepts: Sequence[Message],
+) -> tuple[list[Message], dict[str, npt.NDArray[np.float64]]]:
+    """Separate the alternatives that LMs sent from one percept per sender.
+
+    A child LM that can't tell its orientations apart sends several messages in a
+    step: its most likely orientation first, then the alternatives.
+
+    Args:
+        percepts: All percepts of a step.
+
+    Returns:
+        The first percept of each sender, and the orientations from all messages of
+        the senders that sent more than one, shape (N, 3, 3), by sender.
+    """
+    by_sender: dict[str, list[Message]] = {}
+    for percept in percepts:
+        by_sender.setdefault(percept.sender_id, []).append(percept)
+    first_percepts = [messages[0] for messages in by_sender.values()]
+    pose_candidates = {
+        sender: np.array([message.get_pose_vectors().value for message in messages])
+        for sender, messages in by_sender.items()
+        if len(messages) > 1
+    }
+    return first_percepts, pose_candidates
 
 
 def evidence_update_threshold(
@@ -212,6 +244,23 @@ class EvidenceGraphLM(GraphLM):
             LM.
         hypotheses_updater_args: Dictionary of configuration parameters for the
             hypotheses updater.
+        output_pool_percent: If given, `get_alternative_outputs` offers the
+            orientations of all hypotheses of the most likely object whose evidence is
+            within this percentage of its highest evidence. The receiving LM chooses
+            among them: for each of its hypotheses when matching, and with the detected
+            rotation when learning. If None, only the most likely orientation is sent.
+        mlh_identity_pool_percent: If given, the most likely hypothesis is the one
+            closest to identity in the body's reference frame, among the hypotheses of
+            the most likely object whose evidence is within this percentage of its
+            highest evidence. An LM that can't tell several poses of a symmetric object
+            apart then reports a consistent one. If None, it is the hypothesis with the
+            highest evidence.
+        stored_orientation_choice: When learning, whether to choose the orientation
+            closest to identity among those a child offered "after_rf_transform" or
+            "before_rf_transform", i.e. in this LM's reference frame or in the body's.
+            "before_rf_transform" is a negative control: the stored orientation of a
+            symmetric child then changes with the rotation this object is learned at.
+            Doesn't affect matching.
 
     Debugging Attributes:
         use_multithreading: Whether to calculate evidence updates for different
@@ -252,6 +301,11 @@ class EvidenceGraphLM(GraphLM):
         gsg: EvidenceGoalGenerator | None = None,
         hypotheses_updater_class: type[HypothesesUpdater] = DefaultHypothesesUpdater,
         hypotheses_updater_args: dict | None = None,
+        output_pool_percent: float | None = None,
+        mlh_identity_pool_percent: float | None = None,
+        stored_orientation_choice: Literal[
+            "after_rf_transform", "before_rf_transform"
+        ] = "after_rf_transform",
         *args,
         **kwargs,
     ) -> None:
@@ -286,6 +340,18 @@ class EvidenceGraphLM(GraphLM):
         self.required_symmetry_evidence = required_symmetry_evidence
         # --- Model Params ---
         self.max_graph_size = max_graph_size
+        # --- Output Params ---
+        self.output_pool_percent = output_pool_percent
+        self.mlh_identity_pool_percent = mlh_identity_pool_percent
+        # --- Learning Params ---
+        if stored_orientation_choice not in {
+            "after_rf_transform",
+            "before_rf_transform",
+        }:
+            raise ValueError(
+                f"Unknown stored_orientation_choice {stored_orientation_choice!r}"
+            )
+        self.stored_orientation_choice = stored_orientation_choice
         # --- Debugging Params ---
         self.use_multithreading = use_multithreading
 
@@ -361,9 +427,7 @@ class EvidenceGraphLM(GraphLM):
             return
 
         first_movement_detected = self._agent_moved_since_reset()
-        buffer_data = self._add_displacements(percepts)
-        self.buffer.append(buffer_data)
-        self.buffer.append_input_percepts(percepts)
+        first_percepts = self._append_to_buffer(percepts)
 
         if first_movement_detected:
             logger.debug("performing matching step.")
@@ -380,7 +444,7 @@ class EvidenceGraphLM(GraphLM):
             self.set_individual_ts(terminal_state="no_match")
 
         if self.gsg is not None:
-            self.gsg.step(ctx, feature_percepts)
+            self.gsg.step(ctx, [p for p in first_percepts if p.process_features_in_lm])
 
         stats = self.collect_stats_to_save()
         self.buffer.update_stats(stats, append=self.has_detailed_logger)
@@ -395,9 +459,93 @@ class EvidenceGraphLM(GraphLM):
             self._displace_hypotheses(percepts)
             return
 
-        buffer_data = self._add_displacements(percepts)
-        self.buffer.append(buffer_data)
-        self.buffer.append_input_percepts(percepts)
+        self._append_to_buffer(percepts)
+
+    def _append_to_buffer(self, percepts: Sequence[Message]) -> list[Message]:
+        """Add a step's percepts to the buffer, with one row per sender.
+
+        The parent's rotation isn't settled until the end of the episode, so when
+        learning, the alternatives are kept for `_features_to_store` to choose from.
+
+        Args:
+            percepts: All percepts of the step.
+
+        Returns:
+            The first percept of each sender, with displacements.
+        """
+        first_percepts, pose_candidates = split_alternatives(percepts)
+        self.buffer.append(self._add_displacements(first_percepts))
+        self.buffer.append_input_percepts(first_percepts)
+        if pose_candidates and self.mode is ExperimentMode.TRAIN:
+            self.buffer.add_pose_candidates(pose_candidates)
+        return first_percepts
+
+    def _select_features_to_use(self, percepts: Sequence[Message]) -> dict[str, dict]:
+        """Extract the features to match, with all orientations a sender offered.
+
+        Args:
+            percepts: All percepts of the step.
+
+        Returns:
+            Features by input channel. Channels that sent alternatives also have
+            "pose_candidates", shape (N, 3, 3), for each hypothesis to choose from.
+        """
+        first_percepts, pose_candidates = split_alternatives(percepts)
+        features_to_use = super()._select_features_to_use(first_percepts)
+        for input_channel, candidates in pose_candidates.items():
+            features_to_use[input_channel]["pose_candidates"] = candidates
+        return features_to_use
+
+    def _features_to_store(self) -> dict[str, dict[str, npt.NDArray]]:
+        """Return the buffered features, with one orientation chosen per step.
+
+        Where a child offered several orientations, the one closest to identity is
+        stored. By default they are compared after `apply_rf_transform_to_points`, as
+        they would be stored in this LM's model.
+
+        The features are returned in the body's reference frame, because updating the
+        memory transforms them into the model.
+
+        Returns:
+            Features by input channel.
+        """
+        features = super()._features_to_store()
+        for channel, by_row in self.buffer.get_pose_candidates_on_object().items():
+            for row, candidates in by_row.items():
+                if self.stored_orientation_choice == "after_rf_transform":
+                    compared = self._transform_into_model(candidates)
+                else:
+                    compared = candidates
+                chosen = closest_orientation(compared, np.eye(3))
+                features[channel]["pose_vectors"][row] = candidates[chosen].flatten()
+        return features
+
+    def _transform_into_model(
+        self, orientations: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """Transform sensed orientations the way updating the memory does.
+
+        Args:
+            orientations: Orientations in the body's reference frame, shape (N, 3, 3).
+
+        Returns:
+            The orientations in the detected object's model, shape (N, 3, 3). They are
+            unchanged for a new object, which is stored untransformed.
+        """
+        if (
+            self.detected_object not in self.graph_memory.get_memory_ids()
+            or self.detected_rotation_r is None
+        ):
+            return orientations
+        # Only the orientations matter here, so the locations are all zero.
+        _, features = apply_rf_transform_to_points(
+            locations=np.zeros((len(orientations), 3)),
+            features={"pose_vectors": orientations.reshape(-1, 9)},
+            location_rel_model=np.zeros(3),
+            object_location_rel_body=np.zeros(3),
+            object_rotation=self.detected_rotation_r.inv(),
+        )
+        return features["pose_vectors"].reshape(-1, 3, 3)
 
     def receive_votes(self, vote_data):
         """Get evidence count votes and use to update own evidence counts.
@@ -573,6 +721,70 @@ class EvidenceGraphLM(GraphLM):
             sender_id=self.learning_module_id,
             sender_type="LM",
         )
+
+    def get_alternative_outputs(self) -> list[Message]:
+        """Return the other orientations that could be sent, one message each.
+
+        Returns:
+            Copies of the output with the orientation of every other hypothesis in the
+            pool. Empty if `output_pool_percent` is not set or the output is withheld.
+        """
+        if self.output_pool_percent is None:
+            return []
+        output = self.get_output()
+        if not output.pass_message:
+            return []
+        graph_id, mlh_id = self.current_mlh["graph_id"], self.current_mlh["mlh_id"]
+        poses = np.asarray(self._hypotheses[graph_id].poses)
+        alternatives = []
+        for hypothesis_id in self._evidence_pool(graph_id, self.output_pool_percent):
+            if hypothesis_id == mlh_id:
+                continue
+            message = copy.copy(output)
+            message.morphological_features = {
+                **output.morphological_features,
+                "pose_vectors": OrientationMatrix(poses[hypothesis_id]),
+            }
+            alternatives.append(message)
+        return alternatives
+
+    def _evidence_pool(
+        self, graph_id: str, pool_percent: float
+    ) -> npt.NDArray[np.int64]:
+        """Return the ids of an object's hypotheses near its highest evidence.
+
+        Args:
+            graph_id: The object.
+            pool_percent: Evidence window, in percent of the highest evidence.
+
+        Returns:
+            Hypothesis ids, shape (N,).
+        """
+        evidence = np.asarray(self._hypotheses[graph_id].evidence)
+        top = evidence.max()
+        return np.flatnonzero(evidence >= top - abs(top) * pool_percent / 100)
+
+    def get_output_candidates(self, pool_percent: float) -> npt.NDArray[np.float64]:
+        """Return the orientations that could stand in for the MLH in the output.
+
+        These are the hypotheses of the most likely object whose evidence is within
+        `pool_percent` percent of that object's highest evidence. On a symmetric
+        object they are many and spread out; on an object whose pose is resolved
+        they sit close to the MLH.
+
+        Args:
+            pool_percent: Evidence window, in percent of the highest evidence.
+
+        Returns:
+            Hypothesis pose matrices of shape (N, 3, 3), in the same form as the
+            pose vectors of `get_output`. Empty if there is no MLH yet.
+        """
+        mlh = self._get_current_mlh()
+        graph_id = mlh["graph_id"]
+        if mlh["mlh_id"] is None or graph_id not in self._hypotheses:
+            return np.empty((0, 3, 3))
+        in_pool = self._evidence_pool(graph_id, pool_percent)
+        return np.asarray(self._hypotheses[graph_id].poses)[in_pool]
 
     # ------------------ Getters & Setters ---------------------
     def set_detected_object(self, terminal_state):
@@ -1301,6 +1513,10 @@ class EvidenceGraphLM(GraphLM):
     def _calculate_most_likely_hypothesis(self, graph_id=None):
         """Return pose with highest evidence count.
 
+        With `mlh_identity_pool_percent`, the most likely hypothesis over all objects
+        is the one closest to identity among those near the highest evidence. The
+        most likely hypothesis of a named object is not affected.
+
         Args:
             graph_id: If provided, find mlh pose for this object. If graph_id is None
                 look through all objects and finds most likely one.
@@ -1323,6 +1539,8 @@ class EvidenceGraphLM(GraphLM):
                     if evidence > highest_evidence_so_far:
                         mlh = self._get_mlh_dict_from_id(next_graph_id, mlh_id)
                         highest_evidence_so_far = evidence
+            if mlh and self.mlh_identity_pool_percent is not None:
+                mlh = self._prefer_identity(mlh)
 
         if not mlh:  # No objects in memory
             mlh = self.current_mlh
@@ -1332,6 +1550,27 @@ class EvidenceGraphLM(GraphLM):
             f"with evidence {np.round(mlh['evidence'], 2)}"
         )
         return mlh
+
+    def _prefer_identity(self, mlh: dict[str, Any]) -> dict[str, Any]:
+        """Replace a most likely hypothesis by one that is closer to identity.
+
+        Args:
+            mlh: The hypothesis with the highest evidence.
+
+        Returns:
+            The hypothesis closest to identity among those of the same object within
+            `mlh_identity_pool_percent` of the highest evidence. Its "evidence" stays
+            the object's highest evidence, so that thresholds relative to the most
+            likely hypothesis don't change.
+        """
+        graph_id = mlh["graph_id"]
+        in_pool = self._evidence_pool(graph_id, self.mlh_identity_pool_percent)
+        poses = np.asarray(self._hypotheses[graph_id].poses)[in_pool]
+        chosen = in_pool[closest_orientation(poses, np.eye(3))]
+        return {
+            **self._get_mlh_dict_from_id(graph_id, chosen),
+            "evidence": mlh["evidence"],
+        }
 
     def _get_node_distance_weights(self, distances):
         return (self.max_match_distance - distances) / self.max_match_distance

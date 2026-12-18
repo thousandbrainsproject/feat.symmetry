@@ -481,6 +481,26 @@ def pose_is_new(all_poses, new_pose, similarity_th) -> bool:
     return True
 
 
+def closest_orientation(
+    candidates: npt.NDArray[np.float64], references: npt.NDArray[np.float64]
+) -> npt.NDArray[np.int64]:
+    """Return the index of the candidate rotation closest to each reference.
+
+    Args:
+        candidates: Rotation matrices to choose from, shape (N, 3, 3).
+        references: One rotation matrix, shape (3, 3), or several, shape (H, 3, 3).
+
+    Returns:
+        Index of the candidate with the smallest rotation angle to each reference:
+        a scalar for one reference, shape (H,) for several. The first of equally
+        close candidates is chosen.
+    """
+    # trace(R_ref^T R_n) = 1 + 2 cos(angle), so the largest trace is the smallest
+    # angle. The trace is the dot product of the two matrices' entries.
+    traces = references.reshape(*references.shape[:-2], 9) @ candidates.reshape(-1, 9).T
+    return np.argmax(traces, axis=-1)
+
+
 def batch_rotate_pose_vectors(
     pose_vectors: SurfacePoseVectors | OrientationMatrix,
     rotations: npt.NDArray[np.float64],

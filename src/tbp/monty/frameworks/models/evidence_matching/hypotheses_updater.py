@@ -370,7 +370,7 @@ class DefaultHypothesesUpdater(HypothesesUpdater):
         sensed_directions = sensed_channel_features["pose_vectors"]
         # TODO: Replace with match statement
         if isinstance(sensed_directions, OrientationMatrix):
-            possible_s_d: list[npt.NDArray[np.float64]] = [sensed_directions]  # type: ignore[list-item]
+            possible_s_d: list[npt.NDArray[np.float64]] = [sensed_directions.value]
         elif isinstance(sensed_directions, SurfacePoseVectors):
             # Check if PCs in patch are similar -> need to sample more directions
             if (

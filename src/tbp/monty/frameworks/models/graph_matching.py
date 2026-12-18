@@ -164,7 +164,9 @@ class MontyForGraphMatching(MontyBase):
                 self._set_stepwise_targets(self.learning_modules[i], sensory_inputs)
 
                 if self.step_type == "matching_step":
-                    input_channels = [obs.sender_id for obs in sensory_inputs]
+                    input_channels = list(
+                        dict.fromkeys(obs.sender_id for obs in sensory_inputs)
+                    )
                     logger.info(
                         f"Sending input from {input_channels}"
                         f" to {self.learning_modules[i].learning_module_id}"
@@ -181,8 +183,7 @@ class MontyForGraphMatching(MontyBase):
                 if self.same_step_lm_outputs:
                     # Parents later in this loop see what this LM inferred from
                     # the current sensation, not the previous one.
-                    learning_module = self.learning_modules[i]
-                    self.learning_module_outputs[i] = learning_module.get_output()
+                    self._refresh_lm_outputs(i)
             else:
                 if self.step_type == "matching_step":
                     logger.info(f"Skipping step on learning module {i}")
@@ -897,7 +898,7 @@ class GraphLM(LearningModule):
 
         self.graph_memory.update_memory(
             locations=self.buffer.get_all_locations_on_object(),
-            features=self.buffer.get_all_features_on_object(),
+            features=self._features_to_store(),
             graph_id=self.detected_object,
             object_location_rel_body=self.buffer.stats["detected_location_rel_body"],
             location_rel_model=self.buffer.stats["detected_location_on_model"],
@@ -906,6 +907,10 @@ class GraphLM(LearningModule):
             else None,
             pose_vector_types=self.buffer.pose_vector_types,
         )
+
+    def _features_to_store(self) -> dict[str, dict[str, npt.NDArray]]:
+        """Return the buffered features to update memory with, by input channel."""
+        return self.buffer.get_all_features_on_object()
 
     def _update_target_graph_mapping(self, detected_object, target_object):
         """Update dicts that keep track which graphs were built from which objects."""

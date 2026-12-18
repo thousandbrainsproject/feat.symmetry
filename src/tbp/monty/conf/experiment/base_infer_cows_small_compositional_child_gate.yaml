@@ -1,0 +1,21 @@
+# @package _global_
+
+# Prototype for sc-8850: base_infer_cows_small_compositional with same-step LM
+# outputs and the child orientation gate. At inference the gate can only use LM2's
+# own most likely hypothesis as the parent orientation.
+
+defaults:
+  - base_infer_cows_small_compositional
+
+experiment:
+  config:
+    python_log_level: WARNING
+    monty_config:
+      monty_args:
+        same_step_lm_outputs: true
+        child_orientation_gate:
+          _target_: tbp.monty.frameworks.models.child_orientation_gate.ChildOrientationGate
+          reference: parent_mlh
+          pool_percent: 20
+    logging:
+      run_name: base_infer_cows_small_compositional_child_gate

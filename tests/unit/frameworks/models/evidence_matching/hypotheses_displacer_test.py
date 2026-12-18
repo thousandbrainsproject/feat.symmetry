@@ -24,6 +24,7 @@ from tbp.monty.frameworks.models.evidence_matching.hypotheses import Hypotheses
 from tbp.monty.frameworks.models.evidence_matching.hypotheses_displacer import (
     DefaultHypothesesDisplacer,
 )
+from tbp.monty.frameworks.utils.spatial_arithmetics import batch_rotate_pose_vectors
 from tbp.monty.geometry import OrientationMatrix, Rotation, SurfacePoseVectors
 from tbp.monty.math import DEFAULT_TOLERANCE
 from tests.strategies.geometry import rotation_matrices
@@ -389,4 +390,127 @@ class ObjectPoseEvidenceTest(TestCase):
         expected_evidence = 1 - 2 * rotation_angle / np.pi
         np.testing.assert_allclose(
             result, expected_evidence, atol=DEFAULT_TOLERANCE, rtol=DEFAULT_TOLERANCE
+        )
+
+
+class PoseCandidatesTest(TestCase):
+    """Each parent hypothesis chooses among the child's candidate orientations."""
+
+    def pose_evidence(
+        self,
+        hypothesis_poses: npt.NDArray[np.float64],
+        stored_pose: npt.NDArray[np.float64],
+        channel_features: dict,
+    ) -> npt.NDArray[np.float64]:
+        """Evidence for hypotheses that all sit on a node storing `stored_pose`.
+
+        Returns:
+            Pose evidence of each hypothesis, shape (H,). In range [-1, 1].
+        """
+        num_hypotheses = len(hypothesis_poses)
+        graph_memory = Mock()
+        graph_memory.get_locations_in_graph.return_value = np.zeros((1, 3))
+        graph_memory.get_graph.return_value.find_nearest_neighbors.return_value = (
+            np.zeros(num_hypotheses, dtype=int)
+        )
+        graph_memory.get_features_at_node.return_value = {
+            "pose_vectors": np.tile(stored_pose.reshape(9), (num_hypotheses, 1, 1)),
+        }
+        displacer = DefaultHypothesesDisplacer(
+            feature_weights={},
+            graph_memory=graph_memory,
+            max_match_distance=0.01,
+            feature_evidence_scorer=Mock(return_value=np.zeros(1)),
+        )
+        return displacer._calculate_evidence_for_new_locations(
+            graph_id="parent_object",
+            input_channel="learning_module_0",
+            search_locations=np.zeros((num_hypotheses, 3)),
+            channel_possible_poses=hypothesis_poses,
+            channel_features=channel_features,
+        )
+
+    @given(hypothesis_poses=rotation_matrices())
+    def test_every_hypothesis_matches_a_fully_symmetric_child_stored_at_identity(
+        self, hypothesis_poses: npt.NDArray[np.float64]
+    ) -> None:
+        # A child that fits at any orientation offers one that suits each hypothesis.
+        evidence = self.pose_evidence(
+            hypothesis_poses=hypothesis_poses,
+            stored_pose=np.eye(3),
+            channel_features={
+                "pose_vectors": OrientationMatrix(Rotation.random().as_matrix()),
+                "pose_candidates": hypothesis_poses[::-1],
+            },
+        )
+
+        # arccos is steep near 1, so rounding errors in the trace are magnified.
+        np.testing.assert_allclose(evidence, 1, rtol=0, atol=1e-6)
+
+    @given(hypothesis_poses=rotation_matrices(), candidates=rotation_matrices())
+    def test_each_hypothesis_takes_the_candidate_closest_to_identity_in_its_frame(
+        self,
+        hypothesis_poses: npt.NDArray[np.float64],
+        candidates: npt.NDArray[np.float64],
+    ) -> None:
+        hypothesis_poses, candidates = hypothesis_poses[:20], candidates[:20]
+
+        chosen = DefaultHypothesesDisplacer._rotate_closest_candidates(
+            candidates, hypothesis_poses
+        )
+
+        for pose, result in zip(hypothesis_poses, chosen, strict=True):
+            # What batch_rotate_pose_vectors gives for every candidate.
+            in_frame = np.array(
+                [
+                    batch_rotate_pose_vectors(OrientationMatrix(c), pose[np.newaxis])[0]
+                    for c in candidates
+                ]
+            )
+            angles = Rotation.from_matrix(in_frame).magnitude()
+            np.testing.assert_allclose(
+                result, in_frame[np.argmin(angles)], rtol=0, atol=DEFAULT_TOLERANCE
+            )
+
+    @given(hypothesis_poses=rotation_matrices())
+    def test_one_candidate_gives_the_same_evidence_as_sending_only_that_pose(
+        self, hypothesis_poses: npt.NDArray[np.float64]
+    ) -> None:
+        sensed, stored = Rotation.random(2).as_matrix()
+        only_pose = {"pose_vectors": OrientationMatrix(sensed)}
+
+        np.testing.assert_allclose(
+            self.pose_evidence(
+                hypothesis_poses,
+                stored,
+                {**only_pose, "pose_candidates": sensed[np.newaxis]},
+            ),
+            self.pose_evidence(hypothesis_poses, stored, only_pose),
+            rtol=0,
+            atol=1e-6,
+        )
+
+    def test_a_child_with_a_known_pose_still_tells_hypotheses_apart(self) -> None:
+        # The candidates of an asymmetric child all sit near its true pose, so only
+        # the hypothesis that agrees with them gets high evidence.
+        hypothesis_poses = Rotation.from_euler(
+            "z", [[0], [90], [180]], degrees=True
+        ).as_matrix()
+        candidates = Rotation.from_euler(
+            "z", [[85], [90], [95]], degrees=True
+        ).as_matrix()
+
+        evidence = self.pose_evidence(
+            hypothesis_poses=hypothesis_poses,
+            stored_pose=np.eye(3),
+            channel_features={
+                "pose_vectors": OrientationMatrix(candidates[0]),
+                "pose_candidates": candidates,
+            },
+        )
+
+        # Evidence falls linearly from 1 at 0 degrees to -1 at 180 degrees; the
+        # wrong hypotheses are 85 degrees away from their closest candidate.
+        np.testing.assert_allclose(
+            evidence, [1 - 2 * 85 / 180, 1, 1 - 2 * 85 / 180], rtol=0, atol=1e-6
         )

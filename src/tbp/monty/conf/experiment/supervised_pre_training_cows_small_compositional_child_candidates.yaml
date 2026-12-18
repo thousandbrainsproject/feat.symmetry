@@ -1,0 +1,21 @@
+# @package _global_
+
+# Prototype for sc-8700: supervised_pre_training_cows_small_compositional with
+# same-step LM outputs, where the child LMs send all their plausible orientations.
+# At the end of an episode, LM2 stores the one closest to identity in its model.
+
+defaults:
+  - supervised_pre_training_cows_small_compositional
+
+experiment:
+  config:
+    monty_config:
+      monty_args:
+        same_step_lm_outputs: true
+      learning_modules:
+        learning_module_0:
+          output_pool_percent: 20
+        learning_module_1:
+          output_pool_percent: 20
+    logging:
+      run_name: supervised_pre_training_cows_small_compositional_child_candidates
