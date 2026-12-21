@@ -111,6 +111,7 @@ class MontyBase(Monty):
         lm_to_lm_vote_matrix: Sequence[Sequence[int]] | None,
         attention_system: AttentionSystem | None = None,
         recurrent_steps: int = 1,
+        same_step_lm_outputs: bool = False,
     ) -> None:
         """Initialize the base class.
 
@@ -139,6 +140,11 @@ class MontyBase(Monty):
             attention_system: The attention system to be used.
                 If `None`, a NoopAttentionSystem will be used.
             recurrent_steps: Number of recurrent learning module steps to perform.
+            same_step_lm_outputs: If True, refresh each LM's percept right after it
+                receives, so a parent LM later in `learning_modules` receives what its
+                children inferred from the current step's sensation. If False (the
+                default), parents receive their children's outputs from the
+                previous step.
 
         Raises:
             ValueError: If `sm_to_lm_matrix` is not defined
@@ -146,6 +152,8 @@ class MontyBase(Monty):
                 do not match
             ValueError: If the keys of `sm_to_agent_dict` do not match the
                 `sensor_module_id`s of `sensor_modules`
+            ValueError: If `same_step_lm_outputs` is True and some LM receives
+                input from an LM that is not indexed before it
         """
         # Basic instance attributes
         self.sensor_modules = sensor_modules
@@ -186,6 +194,18 @@ class MontyBase(Monty):
                 "sm_to_agent_dict must contain exactly one key for each "
                 "sensor_module id; no more, no less!"
             )
+
+        # Same-step outputs only reach a parent that receives after its children;
+        # any other pair would silently stay one step behind.
+        if same_step_lm_outputs and self.lm_to_lm_matrix is not None:
+            for parent, children in enumerate(self.lm_to_lm_matrix):
+                if any(child >= parent for child in children):
+                    raise ValueError(
+                        "same_step_lm_outputs needs every child LM indexed before "
+                        f"its parent, but learning_modules[{parent}] receives "
+                        f"input from {list(children)}."
+                    )
+        self.same_step_lm_outputs = same_step_lm_outputs
 
         self._actions: list[Action] = []
         self._goals: list[Goal] = []
@@ -428,6 +448,22 @@ class MontyBase(Monty):
                 lm_votes=[],
                 compute_possible_matches=self.step_type == "matching_step",
             )
+            if self.same_step_lm_outputs:
+                # Parents later in this loop see what this LM inferred from the
+                # current sensation, not the previous one.
+                self._refresh_lm_percept(lm)
+
+    def _refresh_lm_percept(self, lm: LearningModule) -> None:
+        """Replace an LM's buffered percept with its current output.
+
+        Args:
+            lm: The learning module whose percept to refresh.
+        """
+        percept = lm.get_output()
+        if percept is not None and percept.pass_message:
+            self._lm_percepts[lm.learning_module_id] = percept
+        else:
+            self._lm_percepts.pop(lm.learning_module_id, None)
 
     def learning_modules_vote(self) -> None:
         """Current workaround to reproduce contemporary voting behavior.
