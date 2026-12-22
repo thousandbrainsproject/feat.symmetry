@@ -33,6 +33,7 @@ from tbp.monty.frameworks.utils.graph_matching_utils import (
 )
 from tbp.monty.frameworks.utils.spatial_arithmetics import (
     batch_rotate_pose_vectors,
+    closest_orientation,
     get_angles_for_all_hypotheses,
 )
 from tbp.monty.geometry import OrientationMatrix, SurfacePoseVectors
@@ -111,7 +112,8 @@ class DefaultHypothesesDisplacer:
             feature_weights: How much should each feature be weighted when
                 calculating the evidence update for hypothesis. Weights are stored in a
                 dictionary with keys corresponding to features (same as keys in
-                tolerances).
+                tolerances). For a channel that sends object orientations (an LM),
+                the first "pose_vectors" weight scales the orientation evidence.
             graph_memory: The graph memory to read graphs from.
             max_match_distance: Maximum distance of a tested and stored location
                 to be matched.
@@ -258,10 +260,16 @@ class DefaultHypothesesDisplacer:
         logger.debug(
             f"Calculating evidence for {graph_id} using input from {input_channel}"
         )
-        rotated_pose_vectors = batch_rotate_pose_vectors(
-            channel_features["pose_vectors"],
-            channel_possible_poses,
-        )
+        pose_candidates = channel_features.get("pose_candidates")
+        if pose_candidates is None:
+            rotated_pose_vectors = batch_rotate_pose_vectors(
+                channel_features["pose_vectors"],
+                channel_possible_poses,
+            )
+        else:
+            rotated_pose_vectors = self._rotate_closest_candidates(
+                pose_candidates, channel_possible_poses
+            )
         # Get up to max_nneighbors nearest nodes to search locations.
         channel_locations = self.graph_memory.get_locations_in_graph(
             graph_id, input_channel
@@ -318,7 +326,12 @@ class DefaultHypothesesDisplacer:
                     node_distance_weights,
                 )
             case OrientationMatrix():
-                radius_evidence = self._object_pose_evidence(
+                # Weighted like the surface normal of a sensor channel, by the
+                # first pose_vectors weight (1 unless set in feature_weights).
+                object_pose_weight = self.feature_weights[input_channel][
+                    "pose_vectors"
+                ][0]
+                radius_evidence = object_pose_weight * self._object_pose_evidence(
                     rotated_pose_vectors,
                     new_pos_features,
                 )
@@ -359,6 +372,31 @@ class DefaultHypothesesDisplacer:
             radius_evidence,  # * node_distance_weights,
             axis=1,
         )
+
+    @staticmethod
+    def _rotate_closest_candidates(
+        pose_candidates: npt.NDArray[np.float64],
+        hypothesis_poses: npt.NDArray[np.float64],
+    ) -> npt.NDArray[np.float64]:
+        """Choose a sensed orientation for each hypothesis and rotate it.
+
+        A child LM on a symmetric object can't tell its candidate orientations apart.
+        Each hypothesis of this LM takes the one that is closest to identity in its
+        own reference frame, independently of the other hypotheses.
+
+        With X_n a candidate and P_h a hypothesis pose, the candidate in the
+        hypothesis' frame is X_n P_h^T. The angle of X_n P_h^T to identity is the angle
+        between X_n and P_h, so only the chosen candidates need to be rotated.
+
+        Args:
+            pose_candidates: Sensed orientations to choose from, shape (N, 3, 3).
+            hypothesis_poses: Poses of the hypotheses, shape (H, 3, 3).
+
+        Returns:
+            The chosen orientation in each hypothesis' frame, shape (H, 3, 3).
+        """
+        chosen = pose_candidates[closest_orientation(pose_candidates, hypothesis_poses)]
+        return chosen @ hypothesis_poses.transpose(0, 2, 1)
 
     def _get_node_distance_weights(self, distances):
         return (self.max_match_distance - distances) / self.max_match_distance

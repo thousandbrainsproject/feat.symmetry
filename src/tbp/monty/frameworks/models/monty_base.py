@@ -217,6 +217,7 @@ class MontyBase(Monty):
         self._lm_context_inputs = {}  # TODO: populate top-down connectivity
         self._lm_goals = {}
         self._lm_percepts = {}
+        self._lm_alternative_percepts: dict[str, list[Message]] = {}
         self._lm_percept_inputs = {}
         for lm_send_indx, lm_receive_indices in enumerate(self.lm_to_lm_matrix or []):
             self._lm_percept_inputs[
@@ -298,6 +299,11 @@ class MontyBase(Monty):
             lm.learning_module_id: p
             for lm in self.learning_modules
             if (p := lm.get_output()) is not None and p.pass_message
+        }
+        self._lm_alternative_percepts = {
+            lm.learning_module_id: self._alternative_outputs(lm)
+            for lm in self.learning_modules
+            if lm.learning_module_id in self._lm_percepts
         }
 
         self.path_integrate()
@@ -402,12 +408,7 @@ class MontyBase(Monty):
                     if percept is not None:
                         sm_percepts.append(percept)
 
-            learning_module_ids = self._lm_percept_inputs.get(lm.learning_module_id, [])
-            lm_percepts: list[Message] = []
-            for lm_id in learning_module_ids:
-                percept = self._lm_percepts.get(lm_id)
-                if percept is not None:
-                    lm_percepts.append(percept)
+            lm_percepts = self._lm_percepts_to(lm)
 
             learning_module_ids = self._lm_context_inputs.get(lm.learning_module_id, [])
             lm_contexts: list[Message] = []
@@ -462,8 +463,48 @@ class MontyBase(Monty):
         percept = lm.get_output()
         if percept is not None and percept.pass_message:
             self._lm_percepts[lm.learning_module_id] = percept
+            self._lm_alternative_percepts[lm.learning_module_id] = (
+                self._alternative_outputs(lm)
+            )
         else:
             self._lm_percepts.pop(lm.learning_module_id, None)
+            self._lm_alternative_percepts.pop(lm.learning_module_id, None)
+
+    @staticmethod
+    def _alternative_outputs(lm: LearningModule) -> list[Message]:
+        """Return an LM's alternative outputs, if it offers any.
+
+        Only `EvidenceGraphLM` has `get_alternative_outputs`; other LMs send none.
+
+        Args:
+            lm: The sending learning module.
+
+        Returns:
+            Messages that could stand in for the LM's output, after it.
+        """
+        get_alternative_outputs = getattr(lm, "get_alternative_outputs", None)
+        return [] if get_alternative_outputs is None else get_alternative_outputs()
+
+    def _lm_percepts_to(self, receiver: LearningModule) -> list[Message]:
+        """Return the percepts the receiver's child LMs deliver to it.
+
+        Each child delivers its percept, followed by its alternative outputs, and the
+        receiver chooses among them.
+
+        Args:
+            receiver: The receiving learning module.
+
+        Returns:
+            The percepts, grouped by sender.
+        """
+        lm_percepts: list[Message] = []
+        for lm_id in self._lm_percept_inputs.get(receiver.learning_module_id, []):
+            percept = self._lm_percepts.get(lm_id)
+            if percept is None:
+                continue
+            lm_percepts.append(percept)
+            lm_percepts.extend(self._lm_alternative_percepts.get(lm_id, []))
+        return lm_percepts
 
     def learning_modules_vote(self) -> None:
         """Current workaround to reproduce contemporary voting behavior.
@@ -498,6 +539,7 @@ class MontyBase(Monty):
     def learning_modules_send(self, ctx: RuntimeContext) -> None:
         self._lm_contexts.clear()
         self._lm_percepts.clear()
+        self._lm_alternative_percepts.clear()
         self._lm_votes.clear()
         self._lm_goals.clear()
         self._lm_regions.clear()
@@ -517,6 +559,9 @@ class MontyBase(Monty):
             if percept is not None and percept.pass_message:
                 # single broadcast message keyed by sender_id
                 self._lm_percepts[lm.learning_module_id] = percept
+                self._lm_alternative_percepts[lm.learning_module_id] = (
+                    self._alternative_outputs(lm)
+                )
 
             # TODO: Fix voting, currently there is no common voting message format
             #       Since a vote can be an empty set, need is not None check here
